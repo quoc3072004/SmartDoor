@@ -45,7 +45,7 @@ CamMode desiredMode = MODE_QR_SCAN;   // chế độ server yêu cầu
 
 // Polling lệnh từ server
 const unsigned long POLL_INTERVAL_QR_MS     = 1500;
-const unsigned long POLL_INTERVAL_STREAM_MS = 1000;
+const unsigned long POLL_INTERVAL_STREAM_MS = 3000;
 
 // Failsafe phía thiết bị: tự về QR_SCAN nếu mất liên lạc hoặc stream quá lâu
 const unsigned long STREAM_SERVER_LOSS_TIMEOUT_MS = 15000;
@@ -53,6 +53,10 @@ const unsigned long STREAM_MAX_LOCAL_MS           = 330000;  // > MAX_SESSION c�
 
 // Sau khi bật camera thất bại, không thử lại ngay
 const unsigned long STREAM_RETRY_BLOCK_MS = 20000;
+
+// Giai đoạn 4: nghỉ tối thiểu giữa hai khung gửi lên server (~tối đa 6-7 fps)
+const unsigned long FRAME_MIN_INTERVAL_MS = 150;
+const unsigned long FRAME_HTTP_TIMEOUT_MS = 5000;
 
 unsigned long lastCommandPoll = 0;
 unsigned long lastServerOkTime = 0;
@@ -262,21 +266,28 @@ bool switchTo(CamMode target) {
 // POLLING LỆNH + BÁO TRẠNG THÁI
 // ======================================================
 
+// Một kết nối HTTPS bền dùng chung cho polling lệnh và gửi khung hình.
+// Chỉ dùng tuần tự trong loop() nên không tranh chấp.
+WiFiClientSecure pollClient;
+HTTPClient pollHttp;
+bool apiClientReady = false;
+
+void ensureApiClient() {
+  if (apiClientReady) {
+    return;
+  }
+
+  pollClient.setInsecure();   // Demo. Bản hoàn thiện nên dùng CA certificate.
+  pollHttp.setReuse(true);
+  apiClientReady = true;
+}
+
 bool pollCommand() {
   if (WiFi.status() != WL_CONNECTED) {
     return false;
   }
 
-  // Giữ kết nối HTTPS để không phải bắt tay TLS mỗi giây.
-  static WiFiClientSecure pollClient;
-  static HTTPClient pollHttp;
-  static bool initialized = false;
-
-  if (!initialized) {
-    pollClient.setInsecure();   // Demo. Bản hoàn thiện nên dùng CA certificate.
-    pollHttp.setReuse(true);
-    initialized = true;
-  }
+  ensureApiClient();
 
   String url = String(SERVER_BASE_URL) + "/esp32cam/command";
 
@@ -332,6 +343,15 @@ void pollCommandIfDue() {
   }
 
   lastCommandPoll = millis();
+
+  // Đang stream và server vừa trả lời qua việc nhận khung: không cần hỏi thêm.
+  if (
+    currentMode == MODE_CAMERA_STREAM &&
+    millis() - lastServerOkTime < POLL_INTERVAL_STREAM_MS
+  ) {
+    return;
+  }
+
   pollCommand();
 }
 
@@ -606,37 +626,79 @@ void qrScanTick() {
   Serial.println("------------------------------");
 }
 
-void cameraStreamTick() {
-  /*
-    GIAI ĐOẠN 1: chưa truyền hình ảnh.
-    Chỉ chụp thử một khung mỗi 2 giây và in kích thước ra Serial
-    để chứng minh camera ở chế độ JPEG hoạt động sau khi chuyển.
-    Giai đoạn 4 sẽ thay phần này bằng gửi khung hình lên server.
-  */
-  static unsigned long lastFrameTime = 0;
-
-  if (millis() - lastFrameTime < 2000) {
-    delay(5);
-    return;
+bool pushFrame() {
+  if (WiFi.status() != WL_CONNECTED) {
+    return false;
   }
 
-  lastFrameTime = millis();
+  ensureApiClient();
 
   camera_fb_t* fb = esp_camera_fb_get();
 
   if (!fb) {
     Serial.println("Chup khung hinh that bai");
+    return false;
+  }
+
+  String url = String(SERVER_BASE_URL) + "/esp32cam/frame";
+
+  if (!pollHttp.begin(pollClient, url)) {
+    esp_camera_fb_return(fb);
+    return false;
+  }
+
+  pollHttp.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
+  pollHttp.setTimeout(FRAME_HTTP_TIMEOUT_MS);
+  pollHttp.addHeader("Content-Type", "image/jpeg");
+  pollHttp.addHeader("Accept", "application/json");
+  pollHttp.addHeader("X-Device-Key", ESP32_CAM_KEY);
+
+  int httpCode = pollHttp.POST(fb->buf, fb->len);
+
+  // Trả bộ đệm khung hình ngay để camera chụp tiếp.
+  esp_camera_fb_return(fb);
+
+  if (httpCode != 200) {
+    Serial.printf("Gui khung that bai, HTTP %d\n", httpCode);
+
+    if (httpCode <= 0) {
+      pollClient.stop();   // ép kết nối lại lần sau
+    }
+
+    pollHttp.end();
+    return false;
+  }
+
+  String response = pollHttp.getString();
+  pollHttp.end();
+
+  StaticJsonDocument<128> doc;
+
+  if (deserializeJson(doc, response)) {
+    return false;
+  }
+
+  // Server trả luôn chế độ mong muốn: khi app tắt, thiết bị biết ngay.
+  String mode = doc["mode"] | "QR_SCAN";
+
+  desiredMode =
+    (mode == "CAMERA_STREAM") ? MODE_CAMERA_STREAM : MODE_QR_SCAN;
+
+  lastServerOkTime = millis();
+  return true;
+}
+
+void cameraStreamTick() {
+  static unsigned long lastPush = 0;
+
+  if (millis() - lastPush < FRAME_MIN_INTERVAL_MS) {
+    delay(2);
     return;
   }
 
-  Serial.printf(
-    "Frame: %ux%u, %u bytes\n",
-    fb->width,
-    fb->height,
-    (unsigned)fb->len
-  );
+  pushFrame();
 
-  esp_camera_fb_return(fb);
+  lastPush = millis();
 }
 
 // ======================================================

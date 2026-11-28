@@ -287,7 +287,9 @@ class APILoggerMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         response = await call_next(request)
 
-        if not request.url.path.startswith("/dashboard"):
+        if not request.url.path.startswith(
+            ("/dashboard", "/esp32cam/frame", "/camera/stream")
+        ):
             log_api(
                 request.method,
                 request.url.path,

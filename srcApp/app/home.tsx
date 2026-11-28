@@ -10,16 +10,8 @@ import {
 import { AuthContext } from '../contexts/AuthContext';
 
 export default function HomeScreen() {
-  const {
-    user,
-    isAdmin,
-    doorStatus,
-    alerts,
-    faceFailCount,
-    qrFailCount,
-    closeDoor,
-    refreshDoorStatus,
-  } = useContext(AuthContext);
+  const { user, isAdmin, doorStatus, alerts, refreshDoorStatus } =
+    useContext(AuthContext);
 
   useEffect(() => {
     refreshDoorStatus();
@@ -31,19 +23,21 @@ export default function HomeScreen() {
     <View style={styles.screen}>
       <View style={styles.glow} />
 
+      {/* flexGrow: vừa đủ một màn hình; chỉ cuộn nếu điện thoại quá nhỏ */}
       <ScrollView
         style={styles.container}
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
+        bounces={false}
+        overScrollMode="never"
       >
+        {/* ===== Phần đầu ===== */}
         <View style={styles.header}>
           <View>
             <Text style={styles.logo}>⌂ Smart Door</Text>
             <Text style={styles.hello}>Xin chào,</Text>
             <Text style={styles.name}>{user?.fullName || 'User'}</Text>
-            <Text style={styles.role}>
-              {isAdmin ? 'Admin' : 'User'} · Smart Door Lock
-            </Text>
+            <Text style={styles.role}>{isAdmin ? 'Admin' : 'User'}</Text>
           </View>
 
           <TouchableOpacity
@@ -54,111 +48,108 @@ export default function HomeScreen() {
           </TouchableOpacity>
         </View>
 
-        {alerts.length > 0 && (
-          <View style={styles.alertCard}>
-            <Text style={styles.alertTitle}>⚠ Security Alert</Text>
-            <Text style={styles.alertText}>{alerts[0]}</Text>
-          </View>
-        )}
-
-        <View style={styles.heroCard}>
-          <View style={styles.statusRow}>
-            <View style={styles.pill}>
-              <Text style={styles.pillText}>✓ Wi-Fi Connected</Text>
-            </View>
-
-            <View style={styles.pill}>
-              <Text style={styles.pillText}>▮ 80%</Text>
-            </View>
+        {/* ===== Trạng thái cửa ===== */}
+        <View style={styles.statusCard}>
+          <View style={[styles.lockCircle, isOpen && styles.lockCircleOpen]}>
+            <Text style={styles.lockIcon}>{isOpen ? '🔓' : '🔒'}</Text>
           </View>
 
-          <View style={styles.heroBody}>
-            <View style={styles.lockCircle}>
-              <Text style={styles.lockIcon}>{isOpen ? '🔓' : '🔒'}</Text>
-            </View>
-
-            <View style={styles.heroInfo}>
-              <Text style={styles.heroTitle}>Main Door Lock</Text>
-
-              <View style={styles.lockStateRow}>
-                <Text style={styles.smallLock}>{isOpen ? '🔓' : '🔒'}</Text>
-                <Text style={[styles.lockState, isOpen && styles.openText]}>
-                  {isOpen ? 'Unlocked' : 'Locked'}
-                </Text>
-              </View>
-            </View>
-          </View>
-
-          {isOpen && (
-            <TouchableOpacity style={styles.closeButton} onPress={closeDoor}>
-              <Text style={styles.closeText}>Demo đóng cửa</Text>
-            </TouchableOpacity>
-          )}
-
-          <View style={styles.sliderDots}>
-            <View style={styles.dotActive} />
-            <View style={styles.dot} />
-            <View style={styles.dot} />
-            <View style={styles.dot} />
+          <View style={styles.statusInfo}>
+            <Text style={styles.statusLabel}>Trạng thái cửa</Text>
+            <Text style={[styles.statusValue, isOpen && styles.openText]}>
+              {isOpen ? 'Cửa đang mở' : 'Cửa đang đóng'}
+            </Text>
           </View>
         </View>
 
-        <View style={styles.actionGrid}>
-          <TouchableOpacity
-            style={styles.actionCard}
-            onPress={() => router.push('/face-unlock')}
-          >
-            <View style={styles.actionIcon}>
-              <Text style={styles.actionIconText}>◉</Text>
-            </View>
-            <Text style={styles.actionTitle}>Face Unlock</Text>
-            <Text style={styles.actionDesc}>Mở cửa bằng khuôn mặt</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.actionCard}
-            onPress={() => router.push('/history')}
-          >
-            <View style={styles.actionIcon}>
-              <Text style={styles.actionIconText}>◷</Text>
-            </View>
-            <Text style={styles.actionTitle}>History</Text>
-            <Text style={styles.actionDesc}>Xem lịch sử truy cập</Text>
-          </TouchableOpacity>
-        </View>
-
+        {/* ===== Camera Monitor (admin, full chiều ngang) ===== */}
         {isAdmin && (
-          <View style={styles.actionGrid}>
-            <TouchableOpacity
-              style={styles.actionCard}
-              onPress={() => router.push('/qr-management')}
-            >
-              <View style={styles.actionIcon}>
-                <Text style={styles.actionIconText}>▦</Text>
-              </View>
-              <Text style={styles.actionTitle}>Send Key</Text>
-              <Text style={styles.actionDesc}>Tạo QR gửi cho khách</Text>
-            </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.cameraCard}
+            onPress={() => router.push('/camera-monitor')}
+          >
+            <View style={styles.cameraIcon}>
+              <Text style={styles.cameraIconText}>▶</Text>
+            </View>
 
-            <TouchableOpacity
-              style={styles.actionCard}
-              onPress={() => router.push('/alert-log')}
-            >
-              <View style={styles.actionIcon}>
-                <Text style={styles.actionIconText}>!</Text>
-              </View>
-              <Text style={styles.actionTitle}>Alerts</Text>
-              <Text style={styles.actionDesc}>Xem cảnh báo bảo mật</Text>
-            </TouchableOpacity>
-          </View>
+            <View style={styles.cameraInfo}>
+              <Text style={styles.actionTitle}>Camera Monitor</Text>
+              <Text style={styles.actionDesc}>Xem trực tiếp từ camera</Text>
+            </View>
+
+            <Text style={styles.chevron}>›</Text>
+          </TouchableOpacity>
         )}
 
-        <View style={styles.counterCard}>
-          <Text style={styles.counterText}>
-            Sai Face: {faceFailCount}/3 · Sai QR: {qrFailCount}/3
-          </Text>
+        {/* ===== Lưới chức năng 2 x 2 ===== */}
+        <View style={styles.grid}>
+          <View style={styles.row}>
+            <TouchableOpacity
+              style={styles.actionCard}
+              onPress={() => router.push('/face-unlock')}
+            >
+              <View style={styles.actionIcon}>
+                <Text style={styles.actionIconText}>◉</Text>
+              </View>
+              <View>
+                <Text style={styles.actionTitle}>Face Unlock</Text>
+                <Text style={styles.actionDesc}>Mở cửa bằng khuôn mặt</Text>
+              </View>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.actionCard}
+              onPress={() => router.push('/history')}
+            >
+              <View style={styles.actionIcon}>
+                <Text style={styles.actionIconText}>◷</Text>
+              </View>
+              <View>
+                <Text style={styles.actionTitle}>History</Text>
+                <Text style={styles.actionDesc}>Xem lịch sử truy cập</Text>
+              </View>
+            </TouchableOpacity>
+          </View>
+
+          {isAdmin && (
+            <View style={styles.row}>
+              <TouchableOpacity
+                style={styles.actionCard}
+                onPress={() => router.push('/qr-management')}
+              >
+                <View style={styles.actionIcon}>
+                  <Text style={styles.actionIconText}>▦</Text>
+                </View>
+                <View>
+                  <Text style={styles.actionTitle}>Send Key</Text>
+                  <Text style={styles.actionDesc}>Tạo QR gửi cho khách</Text>
+                </View>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.actionCard}
+                onPress={() => router.push('/alert-log')}
+              >
+                {alerts.length > 0 && (
+                  <View style={styles.badge}>
+                    <Text style={styles.badgeText}>
+                      {alerts.length > 9 ? '9+' : alerts.length}
+                    </Text>
+                  </View>
+                )}
+
+                <View style={styles.actionIcon}>
+                  <Text style={styles.actionIconText}>!</Text>
+                </View>
+                <View>
+                  <Text style={styles.actionTitle}>Alerts</Text>
+                  <Text style={styles.actionDesc}>Xem cảnh báo bảo mật</Text>
+                </View>
+              </TouchableOpacity>
+            </View>
+          )}
         </View>
-      </ScrollView>     
+      </ScrollView>
     </View>
   );
 }
@@ -181,36 +172,39 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   content: {
-    paddingTop: 58,
+    flexGrow: 1,
+    paddingTop: 50,
     paddingHorizontal: 22,
-    paddingBottom: 125,
+    paddingBottom: 24,
   },
+
+  // ----- Header -----
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'flex-start',
-    marginBottom: 24,
+    marginBottom: 18,
   },
   logo: {
     color: '#49F2E4',
     fontSize: 18,
     fontWeight: '900',
-    marginBottom: 26,
+    marginBottom: 14,
   },
   hello: {
     color: '#EAFDFC',
-    fontSize: 20,
+    fontSize: 18,
     fontWeight: '500',
   },
   name: {
     color: '#49F2E4',
-    fontSize: 38,
+    fontSize: 32,
     fontWeight: '900',
     marginTop: 2,
   },
   role: {
     color: '#A8BDBC',
-    marginTop: 6,
+    marginTop: 4,
     fontSize: 13,
     fontWeight: '700',
   },
@@ -228,157 +222,123 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 20,
   },
-  alertCard: {
-    backgroundColor: 'rgba(220,38,38,0.18)',
-    borderWidth: 1,
-    borderColor: 'rgba(248,113,113,0.35)',
-    borderRadius: 22,
-    padding: 16,
-    marginBottom: 18,
-  },
-  alertTitle: {
-    color: '#FCA5A5',
-    fontWeight: '900',
-    fontSize: 16,
-  },
-  alertText: {
-    color: '#FEE2E2',
-    marginTop: 6,
-    lineHeight: 20,
-  },
-  heroCard: {
-    backgroundColor: 'rgba(14,38,36,0.84)',
-    borderRadius: 30,
-    padding: 20,
-    borderWidth: 1,
-    borderColor: 'rgba(102,255,239,0.16)',
-    shadowColor: '#37FFF0',
-    shadowOpacity: 0.22,
-    shadowRadius: 24,
-    elevation: 8,
-    marginBottom: 18,
-  },
-  statusRow: {
-    flexDirection: 'row',
-    gap: 10,
-    marginBottom: 26,
-  },
-  pill: {
-    backgroundColor: 'rgba(255,255,255,0.1)',
-    paddingHorizontal: 13,
-    paddingVertical: 8,
-    borderRadius: 18,
-  },
-  pillText: {
-    color: '#EAFDFC',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  heroBody: {
+
+  // ----- Trạng thái cửa -----
+  statusCard: {
     flexDirection: 'row',
     alignItems: 'center',
+    height: 88,
+    backgroundColor: 'rgba(14,38,36,0.84)',
+    borderRadius: 26,
+    paddingHorizontal: 18,
+    borderWidth: 1,
+    borderColor: 'rgba(102,255,239,0.16)',
+    marginBottom: 12,
   },
   lockCircle: {
-    width: 104,
-    height: 104,
-    borderRadius: 52,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
     backgroundColor: 'rgba(67,242,228,0.12)',
     borderWidth: 1,
     borderColor: 'rgba(67,242,228,0.38)',
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: 18,
+    marginRight: 16,
+  },
+  lockCircleOpen: {
+    backgroundColor: 'rgba(34,197,94,0.14)',
+    borderColor: 'rgba(34,197,94,0.45)',
   },
   lockIcon: {
-    fontSize: 42,
+    fontSize: 26,
   },
-  heroInfo: {
+  statusInfo: {
     flex: 1,
   },
-  heroTitle: {
-    color: '#FFFFFF',
-    fontSize: 24,
-    fontWeight: '900',
-  },
-  heroSub: {
+  statusLabel: {
     color: '#A8BDBC',
-    marginTop: 4,
-    fontSize: 14,
+    fontSize: 12,
+    fontWeight: '700',
   },
-  lockStateRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 18,
-  },
-  smallLock: {
-    fontSize: 15,
-    marginRight: 8,
-  },
-  lockState: {
+  statusValue: {
     color: '#49F2E4',
-    fontSize: 16,
+    fontSize: 22,
     fontWeight: '900',
+    marginTop: 3,
   },
   openText: {
     color: '#22C55E',
   },
-  closeButton: {
-    backgroundColor: 'rgba(248,113,113,0.13)',
-    borderColor: 'rgba(248,113,113,0.35)',
+
+  // ----- Camera Monitor -----
+  cameraCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    height: 88,
+    backgroundColor: 'rgba(73,242,228,0.12)',
+    borderRadius: 26,
+    paddingHorizontal: 18,
     borderWidth: 1,
-    padding: 14,
-    borderRadius: 18,
-    marginTop: 22,
+    borderColor: 'rgba(73,242,228,0.38)',
+    marginBottom: 12,
   },
-  closeText: {
-    color: '#FCA5A5',
-    textAlign: 'center',
+  cameraIcon: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: 'rgba(72,239,228,0.18)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 16,
+  },
+  cameraIconText: {
+    color: '#49F2E4',
+    fontSize: 22,
     fontWeight: '900',
   },
-  sliderDots: {
-    flexDirection: 'row',
-    justifyContent: 'center',
-    gap: 8,
-    marginTop: 24,
+  cameraInfo: {
+    flex: 1,
   },
-  dotActive: {
-    width: 24,
-    height: 6,
-    borderRadius: 6,
-    backgroundColor: '#49F2E4',
+  chevron: {
+    color: '#49F2E4',
+    fontSize: 32,
+    fontWeight: '900',
+    marginLeft: 8,
   },
-  dot: {
-    width: 16,
-    height: 6,
-    borderRadius: 6,
-    backgroundColor: 'rgba(255,255,255,0.22)',
+
+  // ----- Lưới 2 x 2 -----
+  grid: {
+    flex: 1,
+    gap: 12,
   },
-  actionGrid: {
+  row: {
+    flex: 1,
     flexDirection: 'row',
     gap: 12,
-    marginBottom: 12,
+    minHeight: 112,
+    maxHeight: 190,
   },
   actionCard: {
     flex: 1,
-    minHeight: 142,
+    justifyContent: 'space-between',
     backgroundColor: 'rgba(19,45,42,0.88)',
     borderRadius: 24,
-    padding: 18,
+    padding: 16,
     borderWidth: 1,
     borderColor: 'rgba(255,255,255,0.11)',
   },
   actionIcon: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     backgroundColor: 'rgba(72,239,228,0.18)',
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 18,
   },
   actionIconText: {
     color: '#49F2E4',
-    fontSize: 22,
+    fontSize: 20,
     fontWeight: '900',
   },
   actionTitle: {
@@ -388,56 +348,27 @@ const styles = StyleSheet.create({
   },
   actionDesc: {
     color: '#9CA3AF',
-    marginTop: 6,
-    lineHeight: 18,
+    marginTop: 4,
+    lineHeight: 17,
     fontSize: 12,
   },
-  counterCard: {
-    backgroundColor: 'rgba(255,255,255,0.06)',
-    borderRadius: 18,
-    padding: 14,
-    marginTop: 2,
-    marginBottom: 24,
-  },
-  counterText: {
-    color: '#A8BDBC',
-    textAlign: 'center',
-    fontWeight: '700',
-  },
-  bottomNav: {
+
+  // ----- Huy hiệu số cảnh báo -----
+  badge: {
     position: 'absolute',
-    left: 22,
-    right: 22,
-    bottom: 24,
-    height: 74,
-    borderRadius: 38,
-    backgroundColor: 'rgba(10,31,29,0.96)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.1)',
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-around',
-  },
-  navActive: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    backgroundColor: '#49F2E4',
+    top: 12,
+    right: 12,
+    minWidth: 22,
+    height: 22,
+    borderRadius: 11,
+    paddingHorizontal: 6,
+    backgroundColor: '#EF4444',
     alignItems: 'center',
     justifyContent: 'center',
-    shadowColor: '#49F2E4',
-    shadowOpacity: 0.8,
-    shadowRadius: 18,
-    elevation: 10,
   },
-  navActiveText: {
-    color: '#001B19',
-    fontSize: 25,
+  badgeText: {
+    color: '#fff',
+    fontSize: 11,
     fontWeight: '900',
-  },
-  navText: {
-    color: '#EAFDFC',
-    fontSize: 25,
-    opacity: 0.82,
   },
 });

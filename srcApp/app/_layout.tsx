@@ -18,6 +18,7 @@ export default function RootLayout() {
         <Stack.Screen name="history" />
         <Stack.Screen name="alert-log" />
         <Stack.Screen name="profile" />
+        <Stack.Screen name="camera-monitor" />
       </Stack>
     </AuthProvider>
   );
