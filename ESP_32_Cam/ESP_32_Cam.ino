@@ -27,6 +27,26 @@ const char* ESP32_CAM_KEY =
 
 const char* DEVICE_ID =
   "ESP32_CAM_01";
+
+// ======================================================
+// QR DỰ PHÒNG KHI MẤT LIÊN LẠC SERVER (OFFLINE)
+// ======================================================
+
+/*
+  Tạo một mã QR chứa ĐÚNG chuỗi này (bằng bất kỳ trang tạo QR nào).
+  Chỉ được chấp nhận khi ESP32-CAM mất liên lạc server quá
+  OFFLINE_AFTER_MS. Còn online thì chuỗi này đi qua server như mã thường.
+*/
+const char* OFFLINE_QR_TOKEN = "SMARTDOOR-OFFLINE-2026";
+
+const unsigned long OFFLINE_AFTER_MS = 30000;
+
+/*
+  Dây nối sang ESP32 DevKit:
+    ESP32-CAM GPIO14 (TX)  ->  DevKit GPIO16 (RX2)
+    ESP32-CAM GND          ->  DevKit GND   (bắt buộc nối chung GND)
+*/
+#define OFFLINE_TX_PIN 14
 // ======================================================
 // QUẢN LÝ CHẾ ĐỘ (GIAI ĐOẠN 1)
 // ======================================================
@@ -360,6 +380,8 @@ bool sendAck() {
     return false;
   }
 
+  pollClient.stop();   // giải phóng phiên TLS bền trước khi mở phiên mới
+
   WiFiClientSecure client;
   HTTPClient http;
 
@@ -472,11 +494,41 @@ bool isRecentlySentToken(const String& token) {
   );
 }
 
+// Mất liên lạc server: Wi-Fi rớt hoặc lâu không nhận được phản hồi.
+bool isServerOffline() {
+  return (
+    WiFi.status() != WL_CONNECTED ||
+    millis() - lastServerOkTime > OFFLINE_AFTER_MS
+  );
+}
+
+// Xử lý mã QR khi đang offline: chỉ mã dự phòng mới mở cửa.
+void handleOfflineToken(const String& token) {
+  if (token != OFFLINE_QR_TOKEN) {
+    Serial.println("Offline: QR khong phai ma du phong, bo qua");
+    return;
+  }
+
+  if (isRecentlySentToken(token)) {
+    Serial.println("Offline: ma vua dung, tam bo qua");
+    return;
+  }
+
+  Serial.println("Offline: MA DU PHONG HOP LE -> gui lenh mo cua sang DevKit");
+
+  Serial1.println("$OFFOPEN");
+
+  lastSuccessfulToken = token;
+  lastSuccessfulTokenTime = millis();
+}
+
 bool sendTokenToServer(const String& token) {
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("WiFi chua ket noi, khong gui QR");
     return false;
   }
+
+  pollClient.stop();   // giải phóng phiên TLS bền trước khi mở phiên mới
 
   WiFiClientSecure secureClient;
   HTTPClient http;
@@ -602,6 +654,12 @@ void qrScanTick() {
     return;
   }
 
+  // Mất liên lạc server: chỉ chấp nhận mã QR dự phòng.
+  if (isServerOffline()) {
+    handleOfflineToken(token);
+    return;
+  }
+
   if (isRecentlySentToken(token)) {
     Serial.println("QR vua duoc xu ly, tam bo qua");
     return;
@@ -709,6 +767,9 @@ void setup() {
   Serial.begin(115200);
   delay(1000);
 
+  // UART1 chỉ dùng chân TX (GPIO14) gửi lệnh mở cửa offline sang DevKit.
+  Serial1.begin(9600, SERIAL_8N1, -1, OFFLINE_TX_PIN);
+
   Serial.println();
   Serial.println("==============================");
   Serial.println("ESP32-CAM: QR SCAN + CAMERA MONITOR");
@@ -740,9 +801,9 @@ void setup() {
 
   // Luôn khởi động ở chế độ QR_SCAN.
   if (!startQrMode()) {
-    while (true) {
-      delay(1000);
-    }
+    Serial.println("Camera loi, khoi dong lai sau 5 giay...");
+    delay(5000);
+    ESP.restart();
   }
 
   currentMode = MODE_QR_SCAN;

@@ -6,6 +6,8 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
+#include <SPI.h>
+#include <MFRC522.h>
 
 // ======================================================
 // WIFI
@@ -56,6 +58,23 @@ bool oledAvailable = false;
 #define RELAY_PIN        25
 #define DOOR_SENSOR_PIN  26
 #define EXIT_BUTTON_PIN  27
+
+/*
+  Dây từ ESP32-CAM (lệnh mở cửa khi mất Wi-Fi/server):
+    ESP32-CAM GPIO14 (TX) -> DevKit GPIO16 (RX2)
+    GND hai board nối chung.
+*/
+#define CAM_LINK_RX_PIN  16
+
+/*
+  RFID RC522 (SPI mặc định VSPI):
+    SDA/SS -> GPIO5      SCK  -> GPIO18
+    MOSI   -> GPIO23     MISO -> GPIO19
+    RST    -> GPIO32     IRQ  -> GPIO33 (không dùng, thư viện không cần)
+    3.3V   -> 3V3 (TUYỆT ĐỐI không nối 5V)     GND -> GND
+*/
+#define RFID_SS_PIN   5
+#define RFID_RST_PIN  32
 
 /*
   Relay module hiện tại kích HIGH.
@@ -235,7 +254,11 @@ void showNormalOLED() {
     String sourceText =
       unlockSource == "EXIT"
         ? "Exit button"
-        : "Face / QR";
+        : (unlockSource == "OFFLINE_QR"
+            ? "Emergency QR"
+            : (unlockSource == "RFID"
+                ? "RFID card"
+                : "Face / QR"));
 
     drawOLED(
       "ACCESS GRANTED",
@@ -353,6 +376,12 @@ void closeDoorRelay() {
   } else if (unlockSource == "EXIT") {
     pendingReportMessage =
       "Door unlocked by exit button for 5 seconds";
+  } else if (unlockSource == "OFFLINE_QR") {
+    pendingReportMessage =
+      "Door unlocked by emergency QR for 5 seconds";
+  } else if (unlockSource == "RFID") {
+    pendingReportMessage =
+      "Door unlocked by RFID card for 5 seconds";
   } else {
     pendingReportMessage =
       "Door unlocked for 5 seconds";
@@ -373,6 +402,191 @@ void updateRelay() {
     UNLOCK_TIME_MS
   ) {
     closeDoorRelay();
+  }
+}
+
+// ======================================================
+// RFID RC522 (CHẠY CỤC BỘ, KHÔNG CẦN WI-FI)
+// ======================================================
+
+/*
+  Danh sách UID thẻ được phép, ghi cứng trong code.
+  Cách lấy UID: nạp code, mở Serial Monitor (115200), quét thẻ,
+  chép dòng "RFID UID: AA:BB:CC:DD" vào danh sách bên dưới.
+*/
+const char* ALLOWED_RFID_UIDS[] = {
+  "DE:AD:BE:EF",   // <-- thay bằng UID thẻ thật của bạn
+};
+
+const size_t ALLOWED_RFID_COUNT =
+  sizeof(ALLOWED_RFID_UIDS) / sizeof(ALLOWED_RFID_UIDS[0]);
+
+const unsigned long RFID_POLL_MS = 150;
+const unsigned long RFID_SAME_CARD_COOLDOWN_MS = 2000;
+const unsigned long RFID_HEALTH_CHECK_MS = 10000;
+
+MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
+
+bool rfidReady = false;
+
+String lastRfidUid = "";
+unsigned long lastRfidTimeMs = 0;
+unsigned long lastRfidPollMs = 0;
+unsigned long lastRfidHealthMs = 0;
+
+bool rfidVersionValid() {
+  byte v = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+
+  // 0x00 hoặc 0xFF: không giao tiếp được với chip RC522.
+  return v != 0x00 && v != 0xFF;
+}
+
+void setupRfid() {
+  SPI.begin();   // SCK 18, MISO 19, MOSI 23 (mặc định của ESP32)
+
+  rfid.PCD_Init();
+  delay(50);
+
+  rfidReady = rfidVersionValid();
+
+  if (rfidReady) {
+    Serial.println("RFID RC522 san sang");
+  } else {
+    Serial.println("RFID RC522 KHONG PHAT HIEN - kiem tra day noi va nguon 3.3V");
+  }
+}
+
+// Thỉnh thoảng kiểm tra RC522, tự khởi tạo lại nếu bị treo.
+void checkRfidHealth() {
+  unsigned long now = millis();
+
+  if (now - lastRfidHealthMs < RFID_HEALTH_CHECK_MS) {
+    return;
+  }
+
+  lastRfidHealthMs = now;
+
+  if (rfidVersionValid()) {
+    rfidReady = true;
+    return;
+  }
+
+  Serial.println("RC522 mat phan hoi, khoi tao lai...");
+
+  rfid.PCD_Init();
+  delay(50);
+
+  rfidReady = rfidVersionValid();
+}
+
+String rfidUidToString(const MFRC522::Uid& uid) {
+  String text = "";
+
+  for (byte i = 0; i < uid.size; i++) {
+    if (i > 0) {
+      text += ":";
+    }
+
+    if (uid.uidByte[i] < 0x10) {
+      text += "0";
+    }
+
+    text += String(uid.uidByte[i], HEX);
+  }
+
+  text.toUpperCase();
+  return text;
+}
+
+bool isAllowedRfid(const String& uid) {
+  for (size_t i = 0; i < ALLOWED_RFID_COUNT; i++) {
+    if (uid.equalsIgnoreCase(ALLOWED_RFID_UIDS[i])) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+void updateRfid() {
+  checkRfidHealth();
+
+  if (!rfidReady) {
+    return;
+  }
+
+  unsigned long now = millis();
+
+  if (now - lastRfidPollMs < RFID_POLL_MS) {
+    return;
+  }
+
+  lastRfidPollMs = now;
+
+  if (!rfid.PICC_IsNewCardPresent()) {
+    return;
+  }
+
+  if (!rfid.PICC_ReadCardSerial()) {
+    return;
+  }
+
+  String uid = rfidUidToString(rfid.uid);
+
+  // Kết thúc phiên đọc để thẻ không bị đọc lặp liên tục.
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+
+  if (
+    uid == lastRfidUid &&
+    now - lastRfidTimeMs < RFID_SAME_CARD_COOLDOWN_MS
+  ) {
+    return;
+  }
+
+  lastRfidUid = uid;
+  lastRfidTimeMs = now;
+
+  Serial.print("RFID UID: ");
+  Serial.println(uid);
+
+  if (isAllowedRfid(uid)) {
+    openDoor("RFID");
+  } else {
+    Serial.println("RFID: the khong duoc phep");
+
+    showTemporaryOLED(
+      "ACCESS DENIED",
+      "Unknown card",
+      uid
+    );
+  }
+}
+
+// ======================================================
+// LỆNH TỪ ESP32-CAM (QR DỰ PHÒNG, KHÔNG CẦN WI-FI)
+// ======================================================
+
+String camLinkBuffer = "";
+
+void updateCamLink() {
+  while (Serial2.available()) {
+    char c = (char)Serial2.read();
+
+    if (c == '\n') {
+      camLinkBuffer.trim();
+
+      if (camLinkBuffer == "$OFFOPEN") {
+        Serial.println("ESP32-CAM: QR du phong hop le");
+        openDoor("OFFLINE_QR");
+      }
+
+      camLinkBuffer = "";
+    } else if (camLinkBuffer.length() < 32) {
+      camLinkBuffer += c;
+    } else {
+      camLinkBuffer = "";   // rác trên đường truyền
+    }
   }
 }
 
@@ -945,6 +1159,9 @@ void setup() {
   Serial.begin(115200);
   delay(300);
 
+  // UART2 chỉ nhận (RX = GPIO16) từ ESP32-CAM.
+  Serial2.begin(9600, SERIAL_8N1, CAM_LINK_RX_PIN, -1);
+
   Serial.println();
   Serial.println("==============================");
   Serial.println("ESP32 DEVKIT SMART DOOR");
@@ -1003,6 +1220,8 @@ void setup() {
     );
   }
 
+  setupRfid();
+
   beginWiFi();
 
   /*
@@ -1018,6 +1237,8 @@ void setup() {
     millis() - waitStart < 5000 &&
     WiFi.status() != WL_CONNECTED
   ) {
+    updateCamLink();
+    updateRfid();
     updateExitButton();
     updateDoorSensor();
     updateRelay();
@@ -1069,6 +1290,8 @@ void loop() {
     Xử lý phần cứng trước để relay luôn được
     ngắt đúng sau 5 giây, kể cả HTTP bị chậm.
   */
+  updateCamLink();
+  updateRfid();
   updateExitButton();
   updateDoorSensor();
   updateRelay();
