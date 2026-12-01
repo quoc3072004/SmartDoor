@@ -8,6 +8,7 @@
 #include <Adafruit_SSD1306.h>
 #include <SPI.h>
 #include <MFRC522.h>
+#include <Preferences.h>
 
 // ======================================================
 // WIFI
@@ -22,7 +23,7 @@ const char* WIFI_PASS = "matkhaugi";
 
 // Không thêm "/" ở cuối.
 const char* SERVER_BASE_URL =
-  "https://rational-roberts-mechanics-feet.trycloudflare.com";
+  "https://api.quocnguyeniuh.io.vn/";
 
 // Phải giống ESP32_DEVKIT_KEY trong .env server.
 const char* ESP32_DEVKIT_KEY =
@@ -75,6 +76,30 @@ bool oledAvailable = false;
 */
 #define RFID_SS_PIN   5
 #define RFID_RST_PIN  32
+
+/*
+  CỬA CUỐN: động cơ bước 28BYJ-48 + driver ULN2003
+    ULN2003 IN1 -> GPIO13     ULN2003 IN2 -> GPIO33
+    ULN2003 IN3 -> GPIO17     ULN2003 IN4 -> GPIO4
+    ULN2003 (+) -> 5V riêng cho động cơ, (-) -> GND (nối chung GND với ESP32)
+
+  Nút bấm đóng/mở cửa cuốn:
+    GPIO14 -> nút -> GND   (INPUT_PULLUP, nhấn = LOW)
+*/
+#define GARAGE_IN1_PIN     13
+#define GARAGE_IN2_PIN     33
+#define GARAGE_IN3_PIN     17
+#define GARAGE_IN4_PIN     4
+#define GARAGE_BUTTON_PIN  14
+#define GARAGE_BUTTON_PRESSED LOW
+
+// 28BYJ-48 half-step: 4096 bước = 1 vòng trục ra.
+// Điều chỉnh cho vừa hành trình cửa cuốn của mô hình.
+const long GARAGE_TRAVEL_STEPS = 8192;            // = 2 vòng trục ra
+const unsigned long GARAGE_STEP_INTERVAL_US = 1500;   // nhỏ = nhanh (không dưới ~1000)
+
+// Nếu cửa chạy ngược chiều (mở lại thành đóng), đổi 1 thành -1.
+const int8_t GARAGE_OPEN_DIRECTION = 1;
 
 /*
   Relay module hiện tại kích HIGH.
@@ -171,11 +196,57 @@ String lastOLEDLine2 = "";
 String lastOLEDLine3 = "";
 
 // ======================================================
+// TRẠNG THÁI CỬA CUỐN
+// ======================================================
+
+enum GarageState {
+  GARAGE_CLOSED,
+  GARAGE_OPEN,
+  GARAGE_OPENING,
+  GARAGE_CLOSING
+};
+
+GarageState garageState = GARAGE_CLOSED;
+
+long garageStepsRemaining = 0;
+int8_t garageDir = 0;
+int garagePhase = 0;
+unsigned long garageLastStepUs = 0;
+
+// Nút cửa cuốn (debounce).
+bool garageBtnLastRaw = HIGH;
+bool garageBtnStable = HIGH;
+unsigned long garageBtnLastChangeMs = 0;
+
+bool garageMoving() {
+  return (
+    garageState == GARAGE_OPENING ||
+    garageState == GARAGE_CLOSING
+  );
+}
+
+String garageShortText() {
+  switch (garageState) {
+    case GARAGE_OPEN:    return "OPEN";
+    case GARAGE_OPENING: return "OPENING";
+    case GARAGE_CLOSING: return "CLOSING";
+    default:             return "CLOSED";
+  }
+}
+
+// ======================================================
 // URL
 // ======================================================
 
 String makeUrl(const String& path) {
-  return String(SERVER_BASE_URL) + path;
+  String base = String(SERVER_BASE_URL);
+
+  // Bỏ dấu "/" thừa ở cuối để không thành "//esp32/..." (404).
+  while (base.endsWith("/")) {
+    base.remove(base.length() - 1);
+  }
+
+  return base + path;
 }
 
 // ======================================================
@@ -270,6 +341,16 @@ void showNormalOLED() {
     return;
   }
 
+  if (garageMoving()) {
+    drawOLED(
+      "GARAGE DOOR",
+      garageState == GARAGE_OPENING ? "OPENING" : "CLOSING",
+      "Please wait"
+    );
+
+    return;
+  }
+
   if (!doorStableClosed) {
     drawOLED(
       "SMART DOOR",
@@ -284,13 +365,13 @@ void showNormalOLED() {
     drawOLED(
       "SMART DOOR",
       "LOCKED",
-      "Internet online"
+      String("Net online G:") + garageShortText()
     );
   } else {
     drawOLED(
       "SMART DOOR",
       "LOCKED",
-      "Internet offline"
+      String("Net offline G:") + garageShortText()
     );
   }
 }
@@ -631,6 +712,170 @@ void updateExitButton() {
       không phụ thuộc Wi-Fi/server.
     */
     openDoor("EXIT");
+  }
+}
+
+// ======================================================
+// CỬA CUỐN: ĐỘNG CƠ BƯỚC + NÚT BẤM
+// ======================================================
+
+const uint8_t GARAGE_PINS[4] = {
+  GARAGE_IN1_PIN,
+  GARAGE_IN2_PIN,
+  GARAGE_IN3_PIN,
+  GARAGE_IN4_PIN
+};
+
+// Chuỗi half-step cho 28BYJ-48 (IN1..IN4 nối đúng thứ tự trên).
+const uint8_t GARAGE_HALF_STEP[8][4] = {
+  {1, 0, 0, 0},
+  {1, 1, 0, 0},
+  {0, 1, 0, 0},
+  {0, 1, 1, 0},
+  {0, 0, 1, 0},
+  {0, 0, 1, 1},
+  {0, 0, 0, 1},
+  {1, 0, 0, 1}
+};
+
+Preferences prefs;
+
+void garageWriteCoils(int phase) {
+  for (int i = 0; i < 4; i++) {
+    digitalWrite(GARAGE_PINS[i], GARAGE_HALF_STEP[phase][i]);
+  }
+}
+
+// Nhả cuộn dây khi dừng để động cơ và ULN2003 không nóng.
+void garageReleaseCoils() {
+  for (int i = 0; i < 4; i++) {
+    digitalWrite(GARAGE_PINS[i], LOW);
+  }
+}
+
+void setupGarage() {
+  for (int i = 0; i < 4; i++) {
+    pinMode(GARAGE_PINS[i], OUTPUT);
+    digitalWrite(GARAGE_PINS[i], LOW);
+  }
+
+  pinMode(GARAGE_BUTTON_PIN, INPUT_PULLUP);
+
+  garageBtnLastRaw = digitalRead(GARAGE_BUTTON_PIN);
+  garageBtnStable = garageBtnLastRaw;
+
+  /*
+    Nhớ trạng thái cửa cuốn qua lần khởi động lại.
+    Lưu ý: nếu mất điện đúng lúc cửa đang chạy thì trạng thái lưu có
+    thể lệch so với vị trí thật (mô hình không có công tắc hành trình).
+  */
+  prefs.begin("smartdoor", false);
+
+  bool wasOpen = prefs.getBool("garage_open", false);
+
+  garageState = wasOpen ? GARAGE_OPEN : GARAGE_CLOSED;
+
+  Serial.print("Cua cuon: trang thai da luu = ");
+  Serial.println(garageShortText());
+}
+
+void startGarage(bool opening) {
+  garageState = opening ? GARAGE_OPENING : GARAGE_CLOSING;
+
+  garageDir = opening
+    ? GARAGE_OPEN_DIRECTION
+    : (int8_t)(-GARAGE_OPEN_DIRECTION);
+
+  garageStepsRemaining = GARAGE_TRAVEL_STEPS;
+  garageLastStepUs = micros();
+
+  Serial.println(
+    opening
+      ? "CUA CUON: DANG MO"
+      : "CUA CUON: DANG DONG"
+  );
+}
+
+void finishGarage() {
+  bool opened = (garageState == GARAGE_OPENING);
+
+  garageState = opened ? GARAGE_OPEN : GARAGE_CLOSED;
+
+  garageReleaseCoils();
+
+  prefs.putBool("garage_open", opened);
+
+  Serial.println(
+    opened
+      ? "CUA CUON: DA MO"
+      : "CUA CUON: DA DONG"
+  );
+
+  // Báo lên server khi có mạng.
+  pendingServerReport = true;
+
+  pendingReportMessage =
+    opened
+      ? "Garage door opened"
+      : "Garage door closed";
+}
+
+// Nhấn 1 lần: đang đóng thì mở, đang mở thì đóng.
+void toggleGarage() {
+  if (garageMoving()) {
+    Serial.println("Cua cuon dang chay, bo qua lenh bam");
+    return;
+  }
+
+  startGarage(garageState == GARAGE_CLOSED);
+}
+
+// Chạy từng bước, không chặn vòng lặp (không dùng delay).
+void updateGarage() {
+  if (!garageMoving()) {
+    return;
+  }
+
+  unsigned long nowUs = micros();
+
+  if (nowUs - garageLastStepUs < GARAGE_STEP_INTERVAL_US) {
+    return;
+  }
+
+  garageLastStepUs = nowUs;
+
+  garagePhase = (garagePhase + garageDir + 8) % 8;
+
+  garageWriteCoils(garagePhase);
+
+  garageStepsRemaining--;
+
+  if (garageStepsRemaining <= 0) {
+    finishGarage();
+  }
+}
+
+void updateGarageButton() {
+  bool raw = digitalRead(GARAGE_BUTTON_PIN);
+
+  if (raw != garageBtnLastRaw) {
+    garageBtnLastRaw = raw;
+    garageBtnLastChangeMs = millis();
+  }
+
+  if (millis() - garageBtnLastChangeMs < BUTTON_DEBOUNCE_MS) {
+    return;
+  }
+
+  if (raw == garageBtnStable) {
+    return;
+  }
+
+  garageBtnStable = raw;
+
+  if (garageBtnStable == GARAGE_BUTTON_PRESSED) {
+    Serial.println("DA NHAN NUT CUA CUON");
+    toggleGarage();
   }
 }
 
@@ -1220,6 +1465,7 @@ void setup() {
     );
   }
 
+  setupGarage();
   setupRfid();
 
   beginWiFi();
@@ -1242,6 +1488,8 @@ void setup() {
     updateExitButton();
     updateDoorSensor();
     updateRelay();
+    updateGarageButton();
+    updateGarage();
 
     delay(5);
   }
@@ -1295,11 +1543,14 @@ void loop() {
   updateExitButton();
   updateDoorSensor();
   updateRelay();
+  updateGarageButton();
+  updateGarage();
   updateOLED();
   updateWiFi();
 
   if (
     !relayOpening &&
+    !garageMoving() &&
     WiFi.status() == WL_CONNECTED
   ) {
     /*
@@ -1344,5 +1595,10 @@ void loop() {
     }
   }
 
-  delay(2);
+  // Khi cửa cuốn chạy, không delay để giữ nhịp bước chính xác.
+  if (garageMoving()) {
+    yield();
+  } else {
+    delay(2);
+  }
 }

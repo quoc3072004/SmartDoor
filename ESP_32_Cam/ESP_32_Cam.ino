@@ -19,7 +19,7 @@ const char* WIFI_PASS = "matkhaugi";
 
 // Không thêm dấu "/" ở cuối.
 const char* SERVER_BASE_URL =
-  "https://rational-roberts-mechanics-feet.trycloudflare.com";
+  "https://api.quocnguyeniuh.io.vn/";
 
 // Phải giống ESP32_CAM_KEY trong file .env của server.
 const char* ESP32_CAM_KEY =
@@ -27,6 +27,18 @@ const char* ESP32_CAM_KEY =
 
 const char* DEVICE_ID =
   "ESP32_CAM_01";
+
+// Ghép URL server + đường dẫn, tự bỏ dấu "/" thừa ở cuối SERVER_BASE_URL
+// (tránh lỗi "//esp32cam/..." trả về 404).
+String makeUrl(const char* path) {
+  String base = String(SERVER_BASE_URL);
+
+  while (base.endsWith("/")) {
+    base.remove(base.length() - 1);
+  }
+
+  return base + path;
+}
 
 // ======================================================
 // QR DỰ PHÒNG KHI MẤT LIÊN LẠC SERVER (OFFLINE)
@@ -309,7 +321,7 @@ bool pollCommand() {
 
   ensureApiClient();
 
-  String url = String(SERVER_BASE_URL) + "/esp32cam/command";
+  String url = makeUrl("/esp32cam/command");
 
   if (!pollHttp.begin(pollClient, url)) {
     return false;
@@ -387,7 +399,7 @@ bool sendAck() {
 
   client.setInsecure();
 
-  String url = String(SERVER_BASE_URL) + "/esp32cam/ack";
+  String url = makeUrl("/esp32cam/ack");
 
   if (!http.begin(client, url)) {
     return false;
@@ -536,7 +548,7 @@ bool sendTokenToServer(const String& token) {
   // Demo: bỏ xác minh chứng chỉ HTTPS.
   secureClient.setInsecure();
 
-  String url = String(SERVER_BASE_URL) + "/qr/verify";
+  String url = makeUrl("/qr/verify");
 
   Serial.print("POST: ");
   Serial.println(url);
@@ -698,7 +710,7 @@ bool pushFrame() {
     return false;
   }
 
-  String url = String(SERVER_BASE_URL) + "/esp32cam/frame";
+  String url = makeUrl("/esp32cam/frame");
 
   if (!pollHttp.begin(pollClient, url)) {
     esp_camera_fb_return(fb);
