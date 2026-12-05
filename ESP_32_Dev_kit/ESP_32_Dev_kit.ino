@@ -9,14 +9,30 @@
 #include <SPI.h>
 #include <MFRC522.h>
 #include <Preferences.h>
-
+#include "esp_system.h"
+#include "soc/soc.h"
+#include "soc/rtc_cntl_reg.h"
 
 // ======================================================
 // WIFI
 // ======================================================
 
-const char* WIFI_SSID = "7neem";
-const char* WIFI_PASS = "matkhaugi";
+const char* WIFI_SSID = "NAQ";
+const char* WIFI_PASS = "12356789";
+
+// Công suất phát WiFi. Công suất cao -> dòng đỉnh lớn -> dễ sụt áp reset.
+// Nếu vẫn reset: hạ xuống WIFI_POWER_11dBm hoặc WIFI_POWER_8_5dBm.
+const wifi_power_t WIFI_TX_POWER = WIFI_POWER_15dBm;
+
+// Chờ sau khi có WiFi rồi mới gọi HTTPS đầu tiên (để nguồn ổn định).
+const unsigned long NET_START_DELAY_MS = 2000;
+
+/*
+  Tắt brownout detector (CHỈ để thử nghiệm).
+  Nó không sửa được nguồn yếu, chỉ che lỗi; chip có thể treo/chạy sai.
+  Hãy sửa nguồn (adapter 5V >= 2A, tụ 470-1000uF) rồi để 0.
+*/
+#define DISABLE_BROWNOUT_DETECTOR 0
 
 // ======================================================
 // SERVER
@@ -146,7 +162,7 @@ const unsigned long HTTP_TIMEOUT_MS = 8000;
 
 // Debounce.
 const unsigned long BUTTON_DEBOUNCE_MS = 50;
-const unsigned long SENSOR_DEBOUNCE_MS = 100;
+const unsigned long SENSOR_DEBOUNCE_MS = 50;
 
 // Wi-Fi reconnect.
 const unsigned long WIFI_RETRY_INTERVAL_MS = 10000;
@@ -166,20 +182,72 @@ unsigned long lastHeartbeatMs = 0;
 unsigned long lastWiFiRetryMs = 0;
 unsigned long lastReportAttemptMs = 0;
 
-unsigned long unlockStartMs = 0;
+volatile unsigned long unlockStartMs = 0;
 unsigned long temporaryMessageStartMs = 0;
 
 // ======================================================
 // SYSTEM STATE
 // ======================================================
 
-bool relayOpening = false;
-bool temporaryMessageActive = false;
+volatile bool relayOpening = false;
+bool temporaryMessageActive = false;   // chỉ luồng chính (loop) dùng
 
 bool pendingServerReport = false;
 
-String unlockSource = "";
+/*
+  Nguồn mở khóa dùng mã số thay vì String để hai luồng
+  không đọc/ghi String cùng lúc (String không an toàn đa luồng).
+*/
+enum UnlockSource : uint8_t {
+  SRC_NONE = 0,
+  SRC_SERVER,
+  SRC_EXIT,
+  SRC_OFFLINE_QR,
+  SRC_RFID
+};
+
+volatile uint8_t unlockSourceCode = SRC_NONE;
+
+uint8_t unlockSourceFromString(const String& s) {
+  if (s == "SERVER")     return SRC_SERVER;
+  if (s == "EXIT")       return SRC_EXIT;
+  if (s == "OFFLINE_QR") return SRC_OFFLINE_QR;
+  if (s == "RFID")       return SRC_RFID;
+  return SRC_NONE;
+}
+
+const char* unlockSourceText(uint8_t code) {
+  switch (code) {
+    case SRC_EXIT:       return "Exit button";
+    case SRC_OFFLINE_QR: return "Emergency QR";
+    case SRC_RFID:       return "RFID card";
+    default:             return "Face / QR";
+  }
+}
 String pendingReportMessage = "";
+
+/*
+  Mạng chạy ở một luồng riêng (networkTask, lõi 0) để các cuộc gọi HTTPS
+  chậm không chặn vòng lặp phần cứng (nút bấm, RFID, cảm biến cửa).
+  Hai luồng chia sẻ dữ liệu qua mutex và cờ dưới đây.
+*/
+SemaphoreHandle_t reportMutex = nullptr;
+
+// Server yêu cầu mở khóa: luồng mạng đặt cờ, vòng lặp chính thực hiện.
+volatile bool serverOpenRequested = false;
+
+void queueReport(const String& message) {
+  if (reportMutex) {
+    xSemaphoreTake(reportMutex, portMAX_DELAY);
+  }
+
+  pendingReportMessage = message;
+  pendingServerReport = true;
+
+  if (reportMutex) {
+    xSemaphoreGive(reportMutex);
+  }
+}
 
 // Exit debounce.
 bool exitLastRaw = HIGH;
@@ -188,7 +256,7 @@ unsigned long exitLastChangeMs = 0;
 
 // MC-38 debounce.
 bool doorLastRawClosed = false;
-bool doorStableClosed = false;
+volatile bool doorStableClosed = false;
 unsigned long doorLastChangeMs = 0;
 
 // OLED cache.
@@ -207,7 +275,7 @@ enum GarageState {
   GARAGE_CLOSING
 };
 
-GarageState garageState = GARAGE_CLOSED;
+volatile GarageState garageState = GARAGE_CLOSED;
 
 long garageStepsRemaining = 0;
 int8_t garageDir = 0;
@@ -324,13 +392,7 @@ void showNormalOLED() {
       (remainMs + 999) / 1000;
 
     String sourceText =
-      unlockSource == "EXIT"
-        ? "Exit button"
-        : (unlockSource == "OFFLINE_QR"
-            ? "Emergency QR"
-            : (unlockSource == "RFID"
-                ? "RFID card"
-                : "Face / QR"));
+      unlockSourceText(unlockSourceCode);
 
     drawOLED(
       "ACCESS GRANTED",
@@ -377,7 +439,63 @@ void showNormalOLED() {
   }
 }
 
+/*
+  OLED chỉ do luồng chính (loop) vẽ. Luồng truy cập (RFID/Exit/cảm biến)
+  không đụng vào I2C, chỉ để lại yêu cầu ở đây rồi loop sẽ vẽ.
+  Nhờ vậy RFID không bao giờ phải chờ OLED.
+*/
+SemaphoreHandle_t oledMutex = nullptr;
+volatile bool oledClearTemp = false;
+bool tempRequestPending = false;
+String reqLine1, reqLine2, reqLine3;
+
+void requestTemporaryOLED(
+  const String& line1,
+  const String& line2,
+  const String& line3 = ""
+) {
+  if (!oledMutex) {
+    return;
+  }
+
+  xSemaphoreTake(oledMutex, portMAX_DELAY);
+
+  reqLine1 = line1;
+  reqLine2 = line2;
+  reqLine3 = line3;
+  tempRequestPending = true;
+
+  xSemaphoreGive(oledMutex);
+}
+
 void updateOLED() {
+  if (oledClearTemp) {
+    oledClearTemp = false;
+    temporaryMessageActive = false;
+  }
+
+  if (oledMutex) {
+    String a, b, c;
+    bool have = false;
+
+    xSemaphoreTake(oledMutex, portMAX_DELAY);
+
+    if (tempRequestPending) {
+      a = reqLine1;
+      b = reqLine2;
+      c = reqLine3;
+      tempRequestPending = false;
+      have = true;
+    }
+
+    xSemaphoreGive(oledMutex);
+
+    if (have) {
+      showTemporaryOLED(a, b, c);
+      return;
+    }
+  }
+
   if (temporaryMessageActive) {
     if (
       millis() - temporaryMessageStartMs <
@@ -419,28 +537,27 @@ void openDoor(const String& source) {
     return;
   }
 
-  relayOpening = true;
-
+  // Ghi đủ thông tin trước, rồi mới đặt cờ relayOpening.
   unlockStartMs =
     millis();
 
-  unlockSource =
-    source;
+  unlockSourceCode =
+    unlockSourceFromString(source);
 
-  temporaryMessageActive = false;
+  oledClearTemp = true;
 
   setRelay(true);
 
+  relayOpening = true;
+
   Serial.print("MO KHOA - nguon: ");
   Serial.println(source);
-
-  showNormalOLED();
 }
 
 void closeDoorRelay() {
   /*
     Ngắt relay ngay trước khi thực hiện bất kỳ
-    công việc mạng nào.
+    công việc nào khác.
   */
   setRelay(false);
 
@@ -450,28 +567,29 @@ void closeDoorRelay() {
     "HET 5 GIAY -> TAT RELAY"
   );
 
-  pendingServerReport = true;
+  String message;
 
-  if (unlockSource == "SERVER") {
-    pendingReportMessage =
-      "Door unlocked by server for 5 seconds";
-  } else if (unlockSource == "EXIT") {
-    pendingReportMessage =
-      "Door unlocked by exit button for 5 seconds";
-  } else if (unlockSource == "OFFLINE_QR") {
-    pendingReportMessage =
-      "Door unlocked by emergency QR for 5 seconds";
-  } else if (unlockSource == "RFID") {
-    pendingReportMessage =
-      "Door unlocked by RFID card for 5 seconds";
-  } else {
-    pendingReportMessage =
-      "Door unlocked for 5 seconds";
+  switch (unlockSourceCode) {
+    case SRC_SERVER:
+      message = "Door unlocked by server for 5 seconds";
+      break;
+    case SRC_EXIT:
+      message = "Door unlocked by exit button for 5 seconds";
+      break;
+    case SRC_OFFLINE_QR:
+      message = "Door unlocked by emergency QR for 5 seconds";
+      break;
+    case SRC_RFID:
+      message = "Door unlocked by RFID card for 5 seconds";
+      break;
+    default:
+      message = "Door unlocked for 5 seconds";
+      break;
   }
 
-  unlockSource = "";
+  queueReport(message);
 
-  showNormalOLED();
+  unlockSourceCode = SRC_NONE;
 }
 
 void updateRelay() {
@@ -497,14 +615,24 @@ void updateRelay() {
   chép dòng "RFID UID: AA:BB:CC:DD" vào danh sách bên dưới.
 */
 const char* ALLOWED_RFID_UIDS[] = {
-  "DE:AD:BE:EF",   // <-- thay bằng UID thẻ thật của bạn
+  "10:AF:2A:53",   // thẻ của bạn (thêm thẻ khác: thêm mỗi thẻ một dòng)
 };
 
 const size_t ALLOWED_RFID_COUNT =
   sizeof(ALLOWED_RFID_UIDS) / sizeof(ALLOWED_RFID_UIDS[0]);
 
-const unsigned long RFID_POLL_MS = 150;
-const unsigned long RFID_SAME_CARD_COOLDOWN_MS = 2000;
+const unsigned long RFID_POLL_MS = 40;
+
+// 1 = in log chẩn đoán RFID ra Serial mỗi 5 giây (đặt 0 khi đã chạy ổn).
+#define RFID_DEBUG 1
+
+// Gain anten: 0x40 = 33dB (mặc định thư viện), 0x70 = 48dB (tối đa).
+// Gain quá cao khi nguồn nhiễu có thể làm đọc lỗi -> dùng mặc định trước.
+const byte RFID_GAIN = 0x40;
+
+unsigned long dbgPolls = 0, dbgCards = 0, dbgReadFail = 0;
+unsigned long dbgLastPrintMs = 0;
+const unsigned long RFID_SAME_CARD_COOLDOWN_MS = 1500;
 const unsigned long RFID_HEALTH_CHECK_MS = 10000;
 
 MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
@@ -524,9 +652,10 @@ bool rfidVersionValid() {
 }
 
 void setupRfid() {
-  SPI.begin();   // SCK 18, MISO 19, MOSI 23 (mặc định của ESP32)
+  SPI.begin(18, 19, 23, RFID_SS_PIN);   // SCK, MISO, MOSI, SS (VSPI)
 
   rfid.PCD_Init();
+  rfid.PCD_SetAntennaGain(RFID_GAIN);
   delay(50);
 
   rfidReady = rfidVersionValid();
@@ -556,6 +685,7 @@ void checkRfidHealth() {
   Serial.println("RC522 mat phan hoi, khoi tao lai...");
 
   rfid.PCD_Init();
+  rfid.PCD_SetAntennaGain(RFID_GAIN);
   delay(50);
 
   rfidReady = rfidVersionValid();
@@ -594,6 +724,14 @@ void updateRfid() {
   checkRfidHealth();
 
   if (!rfidReady) {
+#if RFID_DEBUG
+    static unsigned long lastNotReadyMs = 0;
+
+    if (millis() - lastNotReadyMs >= 5000) {
+      lastNotReadyMs = millis();
+      Serial.println("[RFID DBG] rfidReady = false (RC522 khong tra loi)");
+    }
+#endif
     return;
   }
 
@@ -605,11 +743,33 @@ void updateRfid() {
 
   lastRfidPollMs = now;
 
+#if RFID_DEBUG
+  dbgPolls++;
+
+  if (now - dbgLastPrintMs >= 5000) {
+    dbgLastPrintMs = now;
+
+    Serial.printf(
+      "[RFID DBG] ver=0x%02X polls=%lu cards=%lu readFail=%lu ready=%d\n",
+      rfid.PCD_ReadRegister(MFRC522::VersionReg),
+      dbgPolls, dbgCards, dbgReadFail, (int)rfidReady
+    );
+  }
+#endif
+
   if (!rfid.PICC_IsNewCardPresent()) {
     return;
   }
 
+#if RFID_DEBUG
+  dbgCards++;
+#endif
+
   if (!rfid.PICC_ReadCardSerial()) {
+#if RFID_DEBUG
+    dbgReadFail++;
+    Serial.println("[RFID DBG] thay the nhung doc UID that bai");
+#endif
     return;
   }
 
@@ -637,7 +797,7 @@ void updateRfid() {
   } else {
     Serial.println("RFID: the khong duoc phep");
 
-    showTemporaryOLED(
+    requestTemporaryOLED(
       "ACCESS DENIED",
       "Unknown card",
       uid
@@ -813,12 +973,11 @@ void finishGarage() {
   );
 
   // Báo lên server khi có mạng.
-  pendingServerReport = true;
-
-  pendingReportMessage =
+  queueReport(
     opened
       ? "Garage door opened"
-      : "Garage door closed";
+      : "Garage door closed"
+  );
 }
 
 // Nhấn 1 lần: đang đóng thì mở, đang mở thì đóng.
@@ -939,16 +1098,12 @@ void updateDoorSensor() {
     Report chỉ được gửi sau, ngoài hàm này,
     để không làm nghẽn xử lý cảm biến.
   */
-  pendingServerReport = true;
-
-  pendingReportMessage =
+  queueReport(
     doorStableClosed
       ? "Physical door closed"
-      : "Physical door opened";
+      : "Physical door opened"
+  );
 
-  if (!relayOpening) {
-    showNormalOLED();
-  }
 }
 
 // ======================================================
@@ -963,7 +1118,9 @@ void beginWiFi() {
   Serial.print("Dang ket noi WiFi: ");
   Serial.println(WIFI_SSID);
 
+  WiFi.persistent(false);      // không ghi flash mỗi lần kết nối
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
 
   WiFi.disconnect(
     false,
@@ -974,6 +1131,9 @@ void beginWiFi() {
     WIFI_SSID,
     WIFI_PASS
   );
+
+  // Giảm công suất phát để giảm dòng đỉnh.
+  WiFi.setTxPower(WIFI_TX_POWER);
 
   lastWiFiRetryMs =
     millis();
@@ -1035,10 +1195,7 @@ void addDeviceHeaders(
 // ======================================================
 
 void getConfigFromServer() {
-  if (
-    WiFi.status() != WL_CONNECTED ||
-    relayOpening
-  ) {
+  if (WiFi.status() != WL_CONNECTED) {
     return;
   }
 
@@ -1127,10 +1284,7 @@ void getConfigFromServer() {
 // ======================================================
 
 bool sendHeartbeat() {
-  if (
-    WiFi.status() != WL_CONNECTED ||
-    relayOpening
-  ) {
+  if (WiFi.status() != WL_CONNECTED) {
     return false;
   }
 
@@ -1211,10 +1365,7 @@ bool sendHeartbeat() {
 bool sendReport(
   const String& message
 ) {
-  if (
-    WiFi.status() != WL_CONNECTED ||
-    relayOpening
-  ) {
+  if (WiFi.status() != WL_CONNECTED) {
     return false;
   }
 
@@ -1391,19 +1542,168 @@ void checkServerCommand() {
     FastAPI chuyển thành OPEN_DOOR.
   */
   if (command == "OPEN_DOOR") {
-    openDoor("SERVER");
+    serverOpenRequested = true;
   }
 
   http.end();
 }
 
 // ======================================================
+// LUỒNG MẠNG (CHẠY RIÊNG, KHÔNG CHẶN PHẦN CỨNG)
+// ======================================================
+
+void networkTask(void* param) {
+  unsigned long lastCommand = 0;
+  unsigned long lastHeartbeat = 0;
+  unsigned long lastReportAttempt = 0;
+  bool firstSyncDone = false;
+  unsigned long connectedSince = 0;
+
+  for (;;) {
+    if (WiFi.status() == WL_CONNECTED) {
+      unsigned long now = millis();
+
+      if (connectedSince == 0) {
+        connectedSince = now;
+      }
+
+      /*
+        Chưa gọi HTTPS khi:
+        - mới kết nối WiFi (chờ nguồn ổn định),
+        - động cơ cửa cuốn đang chạy (tránh hai tải lớn cùng lúc).
+      */
+      if (
+        now - connectedSince < NET_START_DELAY_MS ||
+        garageMoving()
+      ) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        continue;
+      }
+
+      // Lần đầu có mạng: lấy cấu hình và báo trạng thái.
+      if (!firstSyncDone) {
+        getConfigFromServer();
+        sendHeartbeat();
+
+        lastHeartbeat = millis();
+        firstSyncDone = true;
+      }
+
+      // Gửi báo cáo đang chờ (nếu thất bại, giữ lại và thử lại sau).
+      String message = "";
+      bool hasReport = false;
+
+      xSemaphoreTake(reportMutex, portMAX_DELAY);
+
+      if (pendingServerReport) {
+        message = pendingReportMessage;
+        hasReport = true;
+      }
+
+      xSemaphoreGive(reportMutex);
+
+      if (
+        hasReport &&
+        now - lastReportAttempt >= REPORT_RETRY_MS
+      ) {
+        lastReportAttempt = now;
+
+        if (sendReport(message)) {
+          xSemaphoreTake(reportMutex, portMAX_DELAY);
+
+          // Chỉ xóa nếu trong lúc gửi chưa có báo cáo mới.
+          if (pendingReportMessage == message) {
+            pendingServerReport = false;
+            pendingReportMessage = "";
+          }
+
+          xSemaphoreGive(reportMutex);
+        }
+      }
+
+      if (now - lastCommand >= commandPollMs) {
+        lastCommand = now;
+        checkServerCommand();
+      }
+
+      if (now - lastHeartbeat >= heartbeatIntervalMs) {
+        lastHeartbeat = now;
+        sendHeartbeat();
+      }
+    } else {
+      // Mất Wi-Fi: lần có mạng lại sẽ đồng bộ lại từ đầu.
+      firstSyncDone = false;
+      connectedSince = 0;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+// ======================================================
+// LUỒNG TRUY CẬP (EXIT + MC-38 + RFID + RELAY)
+// ======================================================
+
+/*
+  Luồng riêng cho phần "khóa cửa", chạy lõi 1, ưu tiên cao hơn loop().
+  Sở hữu: RFID (SPI), nút Exit, cảm biến cửa MC-38, relay, ESP32-CAM link.
+  Không dùng OLED/I2C, không gọi mạng -> luôn phản hồi nhanh.
+*/
+void accessTask(void* param) {
+  TickType_t tick = pdMS_TO_TICKS(2);
+
+  if (tick < 1) {
+    tick = 1;
+  }
+
+  for (;;) {
+    updateCamLink();
+    updateRfid();
+    updateExitButton();
+    updateDoorSensor();
+    updateRelay();
+
+    // Server yêu cầu mở khóa (QR hoặc khuôn mặt) do luồng mạng đặt cờ.
+    if (serverOpenRequested) {
+      serverOpenRequested = false;
+      openDoor("SERVER");
+    }
+
+    vTaskDelay(tick);
+  }
+}
+
+// ======================================================
 // SETUP
 // ======================================================
 
+const char* resetReasonText(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXT";
+    case ESP_RST_SW:        return "SW";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    default:                return "OTHER";
+  }
+}
+
 void setup() {
+#if DISABLE_BROWNOUT_DETECTOR
+  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+#endif
+
   Serial.begin(115200);
   delay(300);
+
+  esp_reset_reason_t resetReason = esp_reset_reason();
+
+  reportMutex = xSemaphoreCreateMutex();
+  oledMutex = xSemaphoreCreateMutex();
 
   // UART2 chỉ nhận (RX = GPIO16) từ ESP32-CAM.
   Serial2.begin(9600, SERIAL_8N1, CAM_LINK_RX_PIN, -1);
@@ -1412,6 +1712,13 @@ void setup() {
   Serial.println("==============================");
   Serial.println("ESP32 DEVKIT SMART DOOR");
   Serial.println("==============================");
+
+  Serial.print("Ly do reset: ");
+  Serial.println(resetReasonText(resetReason));
+
+  if (resetReason == ESP_RST_BROWNOUT) {
+    Serial.println("!!! SUT AP NGUON (BROWNOUT) - kiem tra nguon/cap USB/tu loc");
+  }
 
   // Relay mặc định tắt.
   pinMode(
@@ -1448,6 +1755,12 @@ void setup() {
     OLED_SCL
   );
 
+  // Tránh treo vô hạn nếu OLED/I2C có sự cố.
+  Wire.setTimeOut(100);
+
+  // I2C 400kHz: vẽ OLED nhanh gấp ~4 lần, không chặn vòng lặp RFID lâu.
+  Wire.setClock(400000);
+
   oledAvailable =
     display.begin(
       SSD1306_SWITCHCAPVCC,
@@ -1458,7 +1771,7 @@ void setup() {
     drawOLED(
       "SMART DOOR",
       "START",
-      "Booting..."
+      String("Rst:") + resetReasonText(resetReason)
     );
   } else {
     Serial.println(
@@ -1468,6 +1781,9 @@ void setup() {
 
   setupGarage();
   setupRfid();
+
+  // Cho nguồn ổn định trước khi bật radio WiFi (đỉnh dòng lớn).
+  delay(300);
 
   beginWiFi();
 
@@ -1492,6 +1808,18 @@ void setup() {
     updateGarageButton();
     updateGarage();
 
+    // Hiện tiến trình lên OLED (nếu đang mở khóa/có thông báo thì ưu tiên).
+    if (relayOpening || tempRequestPending || oledClearTemp) {
+      updateOLED();
+    } else {
+      drawOLED(
+        "SMART DOOR",
+        "WIFI...",
+        String("Connecting ") +
+          String((millis() - waitStart) / 1000) + "s"
+      );
+    }
+
     delay(5);
   }
 
@@ -1508,12 +1836,7 @@ void setup() {
       WiFi.localIP().toString()
     );
 
-    getConfigFromServer();
-
-    sendHeartbeat();
-
-    lastHeartbeatMs =
-      millis();
+    // Cấu hình và heartbeat đầu tiên do networkTask đảm nhiệm.
   } else {
     Serial.println(
       "WiFi offline - Exit van hoat dong"
@@ -1525,6 +1848,34 @@ void setup() {
       "Exit still works"
     );
   }
+
+  /*
+    Luồng mạng chạy trên lõi 0 (cùng lõi với Wi-Fi), vòng lặp chính
+    ở lõi 1. Ngăn xếp 16 KB vì TLS cần nhiều bộ nhớ.
+  */
+  xTaskCreatePinnedToCore(
+    networkTask,
+    "network",
+    16384,
+    NULL,
+    1,
+    NULL,
+    0
+  );
+
+  /*
+    Luồng truy cập (Exit + MC-38 + RFID + relay) chạy lõi 1,
+    ưu tiên 2 (cao hơn loop) để quẹt thẻ/nhấn nút phản hồi tức thì.
+  */
+  xTaskCreatePinnedToCore(
+    accessTask,
+    "access",
+    6144,
+    NULL,
+    2,
+    NULL,
+    1
+  );
 }
 
 // ======================================================
@@ -1532,69 +1883,17 @@ void setup() {
 // ======================================================
 
 void loop() {
-  unsigned long now =
-    millis();
-
   /*
-    Xử lý phần cứng trước để relay luôn được
-    ngắt đúng sau 5 giây, kể cả HTTP bị chậm.
+    Phân chia luồng:
+      - networkTask (lõi 0): mọi cuộc gọi HTTPS tới server.
+      - accessTask  (lõi 1): RFID, nút Exit, MC-38, relay, link ESP32-CAM.
+      - loop()      (lõi 1): cửa cuốn (động cơ bước), OLED, WiFi reconnect.
   */
-  updateCamLink();
-  updateRfid();
-  updateExitButton();
-  updateDoorSensor();
-  updateRelay();
   updateGarageButton();
   updateGarage();
+
   updateOLED();
   updateWiFi();
-
-  if (
-    !relayOpening &&
-    !garageMoving() &&
-    WiFi.status() == WL_CONNECTED
-  ) {
-    /*
-      Gửi báo cáo đang chờ.
-
-      Nếu thất bại, giữ lại và thử lại sau.
-    */
-    if (
-      pendingServerReport &&
-      now - lastReportAttemptMs >=
-        REPORT_RETRY_MS
-    ) {
-      lastReportAttemptMs = now;
-
-      bool sent =
-        sendReport(
-          pendingReportMessage
-        );
-
-      if (sent) {
-        pendingServerReport = false;
-        pendingReportMessage = "";
-      }
-    }
-
-    if (
-      now - lastCommandMs >=
-      commandPollMs
-    ) {
-      lastCommandMs = now;
-
-      checkServerCommand();
-    }
-
-    if (
-      now - lastHeartbeatMs >=
-      heartbeatIntervalMs
-    ) {
-      lastHeartbeatMs = now;
-
-      sendHeartbeat();
-    }
-  }
 
   // Khi cửa cuốn chạy, không delay để giữ nhịp bước chính xác.
   if (garageMoving()) {

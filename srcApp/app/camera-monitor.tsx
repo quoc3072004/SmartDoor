@@ -15,6 +15,7 @@ import { AuthContext } from '../contexts/AuthContext';
 import { API_BASE_URL, apiRequest } from '../services/api';
 
 type Phase = 'connecting' | 'live' | 'ended' | 'error';
+type TapoDirection = 'left' | 'right' | 'up' | 'down';
 
 type CameraStatus = {
   state: 'idle' | 'starting' | 'streaming' | 'stopping' | 'offline';
@@ -47,6 +48,9 @@ export default function CameraMonitorScreen() {
   const [remaining, setRemaining] = useState(0);
   const [source, setSource] = useState<string>('esp32cam');
 
+  const [ptzBusy, setPtzBusy] = useState(false);
+  const [ptzMessage, setPtzMessage] = useState('');
+
   const tokenRef = useRef(token);
   const cancelledRef = useRef(false);
   const deadlineRef = useRef(0);
@@ -66,6 +70,32 @@ export default function CameraMonitorScreen() {
       // Server vẫn tự tắt khi lease hết hạn, nên bỏ qua lỗi mạng ở đây.
     }
   }, []);
+
+  const movePtz = useCallback(async (direction: TapoDirection) => {
+    if (!tokenRef.current || ptzBusy) return;
+
+    setPtzBusy(true);
+    setPtzMessage('');
+
+    try {
+      await apiRequest(
+        '/camera/ptz/move',
+        {
+          method: 'POST',
+          timeoutMs: 10000,
+          body: JSON.stringify({
+            direction,
+            step: 1,
+          }),
+        },
+        tokenRef.current
+      );
+    } catch (e: any) {
+      setPtzMessage(e?.message || 'Không thể điều khiển camera.');
+    } finally {
+      setPtzBusy(false);
+    }
+  }, [ptzBusy]);
 
   const applyStatus = useCallback((st: CameraStatus) => {
     deadlineRef.current = Date.now() + st.session_seconds_left * 1000;
@@ -273,6 +303,64 @@ document.getElementById('v').onerror=function(){
           </Text>
         )}
 
+        {phase === 'live' && source === 'tapo' && (
+          <View style={styles.ptzContainer}>
+            <Text style={styles.ptzTitle}>ĐIỀU KHIỂN CAMERA</Text>
+
+            <View style={styles.ptzRow}>
+              <TouchableOpacity
+                style={[styles.ptzButton, ptzBusy && styles.ptzDisabled]}
+                disabled={ptzBusy}
+                onPress={() => movePtz('up')}
+              >
+                <Text style={styles.ptzArrow}>↑</Text>
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.ptzRow}>
+              <TouchableOpacity
+                style={[styles.ptzButton, ptzBusy && styles.ptzDisabled]}
+                disabled={ptzBusy}
+                onPress={() => movePtz('left')}
+              >
+                <Text style={styles.ptzArrow}>←</Text>
+              </TouchableOpacity>
+
+              <View style={styles.ptzCenter}>
+                <Text style={styles.ptzCenterText}>
+                  {ptzBusy ? '...' : 'PTZ'}
+                </Text>
+              </View>
+
+              <TouchableOpacity
+                style={[styles.ptzButton, ptzBusy && styles.ptzDisabled]}
+                disabled={ptzBusy}
+                onPress={() => movePtz('right')}
+              >
+                <Text style={styles.ptzArrow}>→</Text>
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.ptzRow}>
+              <TouchableOpacity
+                style={[styles.ptzButton, ptzBusy && styles.ptzDisabled]}
+                disabled={ptzBusy}
+                onPress={() => movePtz('down')}
+              >
+                <Text style={styles.ptzArrow}>↓</Text>
+              </TouchableOpacity>
+            </View>
+
+            {ptzMessage !== '' && (
+              <Text style={styles.ptzError}>{ptzMessage}</Text>
+            )}
+
+            <Text style={styles.ptzHint}>
+              Nhấn các nút để xoay camera theo từng bước.
+            </Text>
+          </View>
+        )}
+
         {source !== 'tapo' && (
           <View style={styles.notice}>
             <Text style={styles.noticeText}>
@@ -424,4 +512,79 @@ const styles = StyleSheet.create({
     fontWeight: '900',
     fontSize: 16,
   },
+  ptzContainer: {
+  marginTop: 20,
+  padding: 16,
+  backgroundColor: 'rgba(255,255,255,0.045)',
+  borderRadius: 20,
+  borderWidth: 1,
+  borderColor: neo.border,
+  alignItems: 'center',
+},
+
+ptzTitle: {
+  color: neo.cyan,
+  fontSize: 13,
+  fontWeight: '900',
+  letterSpacing: 1,
+  marginBottom: 14,
+},
+
+ptzRow: {
+  flexDirection: 'row',
+  alignItems: 'center',
+  justifyContent: 'center',
+  gap: 14,
+  marginBottom: 10,
+},
+
+ptzButton: {
+  width: 58,
+  height: 48,
+  borderRadius: 14,
+  backgroundColor: 'rgba(73,242,228,0.13)',
+  borderWidth: 1,
+  borderColor: 'rgba(73,242,228,0.35)',
+  alignItems: 'center',
+  justifyContent: 'center',
+},
+
+ptzArrow: {
+  color: neo.cyan,
+  fontSize: 27,
+  fontWeight: '900',
+},
+
+ptzCenter: {
+  width: 58,
+  height: 48,
+  borderRadius: 14,
+  backgroundColor: 'rgba(255,255,255,0.06)',
+  alignItems: 'center',
+  justifyContent: 'center',
+},
+
+ptzCenterText: {
+  color: neo.sub,
+  fontWeight: '900',
+  fontSize: 12,
+},
+
+ptzDisabled: {
+  opacity: 0.4,
+},
+
+ptzError: {
+  color: '#FCA5A5',
+  fontSize: 12,
+  textAlign: 'center',
+  marginTop: 8,
+},
+
+ptzHint: {
+  color: neo.sub,
+  fontSize: 11,
+  marginTop: 8,
+  textAlign: 'center',
+},
 });

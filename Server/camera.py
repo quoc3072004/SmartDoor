@@ -17,7 +17,9 @@ Không import từ main.py (tránh import vòng); các hàm xác thực nhỏ đ
 import asyncio
 import hashlib
 import hmac
+import importlib
 import os
+import sys
 import threading
 import time
 from datetime import datetime, timedelta
@@ -33,6 +35,12 @@ from starlette.concurrency import run_in_threadpool
 from auth import SECRET_KEY, verify_token
 from database import Base, SessionLocal
 from models import AccessLog, User
+
+from pydantic import BaseModel
+from typing import Literal
+import logging
+
+logger = logging.getLogger("uvicorn.error")
 
 # ======================================================
 # CẤU HÌNH
@@ -307,11 +315,200 @@ TAPO_FRAME_INTERVAL = 0.1     # ~10 khung/giây gửi cho app
 TAPO_MAX_WIDTH = 640          # thu nhỏ để nhẹ băng thông qua Cloudflare
 TAPO_JPEG_QUALITY = 70
 
-_tapo = {"thread": None, "stop": None, "sid": -1, "error": None}
+_tapo = {
+    "thread": None,
+    "stop": None,
+    "sid": -1,
+    "error": None,
+    "persistent": False,   # True: luồng nền chạy liên tục (quét QR)
+}
+
+# ======================================================
+# TAPO C200 - PAN / TILT CONTROL
+# ======================================================
+
+_tapo_ptz_lock = threading.Lock()
+
+# Điều khiển PTZ bằng ONVIF (dùng chung tài khoản camera với RTSP).
+#   .env:  TAPO_IP=192.168.x.x
+#          TAPO_USERNAME=<tài khoản camera>   TAPO_PASSWORD=<mật khẩu camera>
+#          TAPO_ONVIF_PORT=2020               (tùy chọn, mặc định 2020)
+#          TAPO_PTZ_INVERT_X=1 / TAPO_PTZ_INVERT_Y=1   (đảo chiều nếu bị ngược)
+PTZ_SPEED = 0.5          # tốc độ -1..1
+PTZ_SECONDS_PER_STEP = 0.3   # mỗi bước quay bao lâu (giây)
+
+_onvif_ptz = None        # dịch vụ PTZ đã khởi tạo
+_onvif_token = None      # profile token
+
+
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes")
+
+
+def _get_onvif_ptz():
+    """
+    Khởi tạo ONVIF một lần và tái sử dụng.
+    Chỉ gọi trong threadpool vì thư viện onvif-zeep là đồng bộ.
+    """
+    global _onvif_ptz, _onvif_token
+
+    ip = os.getenv("TAPO_IP", "").strip()
+    username = os.getenv("TAPO_USERNAME", "").strip()
+    password = os.getenv("TAPO_PASSWORD", "")
+    port = int(os.getenv("TAPO_ONVIF_PORT", "2020"))
+
+    if not ip or not username or not password:
+        raise RuntimeError(
+            "Thiếu TAPO_IP, TAPO_USERNAME hoặc TAPO_PASSWORD trong .env"
+        )
+
+    if _onvif_ptz is None:
+        from onvif import ONVIFCamera
+
+        def _connect(adjust_time: bool):
+            cam = ONVIFCamera(
+                ip, port, username, password, adjust_time=adjust_time
+            )
+            media = cam.create_media_service()
+            ptz = cam.create_ptz_service()
+            profile = media.GetProfiles()[0]
+            return ptz, profile.token
+
+        logger.info(
+            "[TAPO PTZ] Kết nối ONVIF: ip=%s port=%s user=%s",
+            ip, port, username,
+        )
+
+        try:
+            ptz, token = _connect(False)
+        except Exception as first_error:
+            # Camera và máy chủ lệch giờ làm ONVIF từ chối đăng nhập
+            # (WS-Security có dấu thời gian). Thử lại có bù lệch giờ.
+            logger.warning(
+                "[TAPO PTZ] Kết nối ONVIF thường lỗi (%s: %r), "
+                "thử lại với adjust_time=True",
+                type(first_error).__name__,
+                first_error,
+            )
+            ptz, token = _connect(True)
+
+        _onvif_ptz = ptz
+        _onvif_token = token
+
+        logger.info("[TAPO PTZ] Đã kết nối ONVIF camera %s:%s", ip, port)
+
+    return _onvif_ptz, _onvif_token
+
+
+def _reset_onvif() -> None:
+    global _onvif_ptz, _onvif_token
+    _onvif_ptz = None
+    _onvif_token = None
+
+
+def _tapo_move_motor(direction: str, step: int):
+    """
+    Xoay camera Tapo một bước bằng ONVIF: ContinuousMove rồi Stop.
+    Mỗi lần nhấn là một bước ngắn, không xoay liên tục.
+    """
+    movements = {
+        "left": (-PTZ_SPEED, 0.0),
+        "right": (PTZ_SPEED, 0.0),
+        "up": (0.0, PTZ_SPEED),
+        "down": (0.0, -PTZ_SPEED),
+    }
+
+    if direction not in movements:
+        raise ValueError("Hướng di chuyển không hợp lệ")
+
+    x, y = movements[direction]
+
+    if _env_flag("TAPO_PTZ_INVERT_X"):
+        x = -x
+
+    if _env_flag("TAPO_PTZ_INVERT_Y"):
+        y = -y
+
+    seconds = PTZ_SECONDS_PER_STEP * step
+
+    with _tapo_ptz_lock:
+        last_exc = None
+
+        # Kết nối có thể hỏng: bỏ client cũ, tạo lại và thử thêm một lần.
+        for attempt in range(2):
+            ptz = None
+            token = None
+
+            try:
+                ptz, token = _get_onvif_ptz()
+
+                req = ptz.create_type("ContinuousMove")
+                req.ProfileToken = token
+                req.Velocity = {"PanTilt": {"x": x, "y": y}}
+
+                ptz.ContinuousMove(req)
+
+                try:
+                    time.sleep(seconds)
+                finally:
+                    # Luôn dừng, tránh camera quay mãi nếu có lỗi giữa chừng.
+                    ptz.Stop({"ProfileToken": token})
+
+                last_exc = None
+                break
+
+            except Exception as e:
+                last_exc = e
+                _reset_onvif()
+                logger.warning(
+                    "[TAPO PTZ][ONVIF] Lần %d lỗi (ip=%s port=%s user=%s): %s: %r",
+                    attempt + 1,
+                    os.getenv("TAPO_IP", ""),
+                    os.getenv("TAPO_ONVIF_PORT", "2020"),
+                    os.getenv("TAPO_USERNAME", ""),
+                    type(e).__name__,
+                    e,
+                )
+
+        if last_exc is not None:
+            if "author" in str(last_exc).lower():
+                raise RuntimeError(
+                    "ONVIF từ chối đăng nhập (kiểm tra TAPO_USERNAME / "
+                    "TAPO_PASSWORD trong .env, và giờ máy chủ so với "
+                    f"camera): {last_exc}"
+                )
+
+            raise last_exc
+
+    return {
+        "success": True,
+        "direction": direction,
+        "step": step,
+        "x": x,
+        "y": y,
+    }
+
+
+# ---- Quét QR từ camera Tapo ----
+#   .env:  QR_SOURCE=tapo   (bật quét QR bằng camera Tapo)
+QR_SCAN_INTERVAL = float(os.getenv("QR_SCAN_INTERVAL", "0.3"))   # giây giữa hai lần dò
+QR_COOLDOWN_FAIL = 8.0     # cùng một mã lỗi: bỏ qua trong 8 giây
+QR_COOLDOWN_OK = 60.0      # mã vừa mở cửa thành công: bỏ qua trong 60 giây
+
+_qr = {
+    "last_token": "",
+    "last_time": 0.0,
+    "last_result": None,
+    "last_at": None,
+}
 
 
 def _use_tapo() -> bool:
     return os.getenv("CAMERA_SOURCE", "esp32cam").strip().lower() == "tapo"
+
+
+def _qr_enabled() -> bool:
+    return os.getenv("QR_SOURCE", "").strip().lower() == "tapo"
 
 
 def _session_still_streaming() -> bool:
@@ -324,85 +521,187 @@ def _session_still_streaming() -> bool:
         db.close()
 
 
-def _tapo_worker(stop_event: threading.Event, sid: int) -> None:
-    """Đọc RTSP trong luồng riêng, mã hóa JPEG và đặt vào _frame."""
-    url = os.getenv("TAPO_RTSP_URL", "")
-    cap = None
+def _make_qr_detector(cv2):
+    # Bản Aruco (OpenCV >= 4.8) dò QR tốt hơn; không có thì dùng bản cổ điển.
+    cls = getattr(cv2, "QRCodeDetectorAruco", None)
+    return cls() if cls is not None else cv2.QRCodeDetector()
+
+
+def _decode_qr(cv2, detector, frame) -> str | None:
+    try:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        text, _points, _straight = detector.detectAndDecode(gray)
+    except cv2.error:
+        return None
+
+    text = (text or "").strip()
+    return text or None
+
+
+def _handle_qr_token(token: str) -> None:
+    """Đưa mã QR vào đúng hàm /qr/verify của main.py (cùng logic, cùng lịch sử)."""
+    now = time.monotonic()
+
+    last_ok = _qr["last_result"] is not None and _qr["last_result"].get("ok")
+    cooldown = QR_COOLDOWN_OK if last_ok else QR_COOLDOWN_FAIL
+
+    if token == _qr["last_token"] and now - _qr["last_time"] < cooldown:
+        return
+
+    _qr["last_token"] = token
+    _qr["last_time"] = now
+
+    if len(token) > 255:
+        print("[QR] Bỏ qua: mã quá dài")
+        return
+
+    db = SessionLocal()
 
     try:
-        import cv2  # import muộn: server vẫn chạy bình thường nếu không dùng Tapo
+        # Nhập muộn để tránh import vòng (main.py import camera.py).
+        main_mod = sys.modules.get("main") or importlib.import_module("main")
 
-        cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+        result = main_mod.verify_qr(
+            main_mod.QRVerifyRequest(token=token, device_id="TAPO_C200"),
+            None,   # tham số xác thực khóa thiết bị: gọi nội bộ nên không cần
+            db,
+        )
 
-        if not cap.isOpened():
-            raise RuntimeError(
-                "Không mở được luồng RTSP của Tapo "
-                "(kiểm tra IP, Camera Account, cùng mạng LAN)"
-            )
-
-        last_encode = 0.0
-        last_check = 0.0
-        fails = 0
-
-        while not stop_event.is_set():
-            now = time.monotonic()
-
-            # Mỗi giây kiểm tra lease: hết hạn/đã tắt thì dừng đọc.
-            if now - last_check >= 1.0:
-                last_check = now
-
-                if not _session_still_streaming():
-                    break
-
-            if _frame["session"] != sid:
-                break
-
-            ok, frame = cap.read()   # luôn đọc liên tục để không bị trễ hình
-
-            if not ok:
-                fails += 1
-
-                if fails > 30:
-                    raise RuntimeError("Mất luồng RTSP từ camera Tapo")
-
-                time.sleep(0.05)
-                continue
-
-            fails = 0
-
-            if now - last_encode < TAPO_FRAME_INTERVAL:
-                continue
-
-            last_encode = now
-
-            h, w = frame.shape[:2]
-
-            if w > TAPO_MAX_WIDTH:
-                frame = cv2.resize(
-                    frame, (TAPO_MAX_WIDTH, int(h * TAPO_MAX_WIDTH / w))
-                )
-
-            ok, buf = cv2.imencode(
-                ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), TAPO_JPEG_QUALITY]
-            )
-
-            if ok and _frame["session"] == sid:
-                _frame["data"] = buf.tobytes()
-                _frame["ts"] = time.time()
-                _frame["seq"] += 1
+        ok = bool(result.get("success"))
+        message = str(result.get("message", ""))
 
     except Exception as e:  # noqa: BLE001
-        _tapo["error"] = str(e)[:200]
+        ok = False
+        message = f"Lỗi xử lý QR: {e}"
 
     finally:
-        if cap is not None:
-            cap.release()
+        db.close()
+
+    _qr["last_result"] = {"ok": ok, "message": message}
+    _qr["last_at"] = datetime.now().isoformat(timespec="seconds")
+
+    print(f"[QR] {'OK' if ok else 'TỪ CHỐI'}: {message}")
+
+
+def _tapo_worker(stop_event: threading.Event, sid: int, persistent: bool) -> None:
+    """
+    Đọc RTSP trong một luồng riêng.
+      - Luôn dò QR nếu QR_SOURCE=tapo.
+      - Chỉ mã hóa JPEG phát cho app khi có phiên Camera Monitor đang chạy.
+      - persistent=True: chạy mãi và tự kết nối lại; False: dừng khi hết phiên.
+    """
+    url = os.getenv("TAPO_RTSP_URL", "")
+    qr_on = _qr_enabled()
+
+    while not stop_event.is_set():
+        cap = None
+
+        try:
+            import cv2  # import muộn: server vẫn chạy nếu không dùng Tapo
+
+            cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+
+            if not cap.isOpened():
+                raise RuntimeError(
+                    "Không mở được luồng RTSP của Tapo "
+                    "(kiểm tra IP, Camera Account, cùng mạng LAN)"
+                )
+
+            _tapo["error"] = None
+
+            detector = _make_qr_detector(cv2) if qr_on else None
+
+            last_encode = 0.0
+            last_qr = 0.0
+            last_check = 0.0
+            fails = 0
+            viewing = False
+            view_sid = sid
+
+            while not stop_event.is_set():
+                now = time.monotonic()
+
+                # Hai lần mỗi giây: kiểm tra có ai đang xem không / lease còn không.
+                if now - last_check >= 0.5:
+                    last_check = now
+
+                    viewing = _use_tapo() and _session_still_streaming()
+
+                    if viewing:
+                        view_sid = _frame["session"]
+                    elif not persistent:
+                        break
+
+                if not persistent and _frame["session"] != sid:
+                    break
+
+                ok, frame = cap.read()   # đọc liên tục để hình không bị trễ
+
+                if not ok:
+                    fails += 1
+
+                    if fails > 30:
+                        raise RuntimeError("Mất luồng RTSP từ camera Tapo")
+
+                    time.sleep(0.05)
+                    continue
+
+                fails = 0
+
+                # --- Quét QR ---
+                if detector is not None and now - last_qr >= QR_SCAN_INTERVAL:
+                    last_qr = now
+
+                    token = _decode_qr(cv2, detector, frame)
+
+                    if token:
+                        _handle_qr_token(token)
+
+                # --- Phát hình cho app (chỉ khi có người xem) ---
+                if viewing and now - last_encode >= TAPO_FRAME_INTERVAL:
+                    last_encode = now
+
+                    h, w = frame.shape[:2]
+                    view = frame
+
+                    if w > TAPO_MAX_WIDTH:
+                        view = cv2.resize(
+                            frame,
+                            (TAPO_MAX_WIDTH, int(h * TAPO_MAX_WIDTH / w)),
+                        )
+
+                    ok, buf = cv2.imencode(
+                        ".jpg",
+                        view,
+                        [int(cv2.IMWRITE_JPEG_QUALITY), TAPO_JPEG_QUALITY],
+                    )
+
+                    if ok and _frame["session"] == view_sid:
+                        _frame["data"] = buf.tobytes()
+                        _frame["ts"] = time.time()
+                        _frame["seq"] += 1
+
+        except Exception as e:  # noqa: BLE001
+            _tapo["error"] = str(e)[:200]
+
+        finally:
+            if cap is not None:
+                cap.release()
+
+        if not persistent:
+            break
+
+        stop_event.wait(5)   # mất kết nối: thử lại sau 5 giây
 
 
 def _start_tapo_reader() -> None:
+    """Chế độ theo yêu cầu (khi chưa bật quét QR): chỉ đọc RTSP lúc có người xem."""
     t = _tapo["thread"]
 
     if t is not None and t.is_alive():
+        if _tapo["persistent"]:
+            return  # luồng nền (QR) đang đọc, dùng chung cho cả việc xem
+
         if _tapo["sid"] == _frame["session"]:
             return  # đang đọc đúng phiên hiện tại
 
@@ -410,16 +709,47 @@ def _start_tapo_reader() -> None:
         t.join(timeout=3)
 
     _tapo["error"] = None
+    _tapo["persistent"] = False
     _tapo["sid"] = _frame["session"]
     _tapo["stop"] = threading.Event()
 
     t = threading.Thread(
         target=_tapo_worker,
-        args=(_tapo["stop"], _tapo["sid"]),
+        args=(_tapo["stop"], _tapo["sid"], False),
         daemon=True,
     )
     _tapo["thread"] = t
     t.start()
+
+
+def start_qr_scanner() -> None:
+    """Gọi một lần lúc server khởi động (xem main_py_patch.txt)."""
+    if not _qr_enabled():
+        return
+
+    if not os.getenv("TAPO_RTSP_URL"):
+        print("[QR] QR_SOURCE=tapo nhưng thiếu TAPO_RTSP_URL, không quét QR")
+        return
+
+    t = _tapo["thread"]
+
+    if t is not None and t.is_alive():
+        return
+
+    _tapo["error"] = None
+    _tapo["persistent"] = True
+    _tapo["sid"] = _frame["session"]
+    _tapo["stop"] = threading.Event()
+
+    t = threading.Thread(
+        target=_tapo_worker,
+        args=(_tapo["stop"], _tapo["sid"], True),
+        daemon=True,
+    )
+    _tapo["thread"] = t
+    t.start()
+
+    print("[QR] Đã bật quét QR bằng camera Tapo")
 
 
 def _status_payload_tapo(s: CameraSession) -> dict:
@@ -460,6 +790,9 @@ def _status_payload_tapo(s: CameraSession) -> dict:
         "session_seconds_left": session_seconds_left,
         "frame_age_ms": frame_age_ms,
         "last_error": error,
+        "qr_enabled": _qr_enabled(),
+        "qr_last_result": _qr["last_result"],
+        "qr_last_at": _qr["last_at"],
     }
 
 
@@ -549,6 +882,65 @@ def camera_status(
     s = _get_session(db)
     _expire_if_needed(db, s)
     return _status_payload(s)
+
+# ======================================================
+# API ĐIỀU KHIỂN PAN / TILT TAPO C200
+# ======================================================
+
+class TapoMoveRequest(BaseModel):
+    direction: Literal["left", "right", "up", "down"]
+    step: int = 1
+
+
+@router.post("/camera/ptz/move")
+async def camera_ptz_move(
+    data: TapoMoveRequest,
+    _: User = Depends(_require_admin),
+    db: Session = Depends(_get_db),
+):
+    if not _use_tapo():
+        raise HTTPException(
+            409,
+            "Điều khiển PTZ chỉ hỗ trợ khi CAMERA_SOURCE=tapo",
+        )
+
+    # Chỉ cho phép điều khiển khi Camera Monitor đang bật.
+    s = _get_session(db)
+    _expire_if_needed(db, s)
+
+    if s.requested_mode != MODE_STREAM:
+        raise HTTPException(
+            409,
+            "Vui lòng bật Camera Monitor trước khi điều khiển camera",
+        )
+
+    if data.step < 1 or data.step > 3:
+        raise HTTPException(
+            400,
+            "step phải nằm trong khoảng 1 đến 3",
+        )
+
+    try:
+        result = await run_in_threadpool(
+            _tapo_move_motor,
+            data.direction,
+            data.step,
+        )
+
+        return result
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        logger.exception("[TAPO PTZ] Điều khiển camera thất bại")
+
+        # Không dùng 502/504: Cloudflare sẽ thay bằng trang lỗi HTML riêng
+        # và app không đọc được nguyên nhân thật. 424 đi qua nguyên vẹn.
+        raise HTTPException(
+            status_code=424,
+            detail=f"Tapo PTZ error: {type(e).__name__}: {str(e)[:300]}",
+        )
 
 
 # ======================================================

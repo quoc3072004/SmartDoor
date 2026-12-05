@@ -5,6 +5,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from datetime import datetime, timedelta
 import os
 import sqlite3
+import secrets
 import uuid
 
 import qrcode
@@ -266,6 +267,13 @@ app = FastAPI(title="Smart Door Server", version="2.0.0 InsightFace")
 
 app.include_router(dashboard_router)
 app.include_router(camera_router)
+
+
+@app.on_event("startup")
+def start_background_workers():
+    from camera import start_qr_scanner
+    start_qr_scanner()
+
 
 def create_door_command(db: Session, command: str):
     cmd = db.query(DoorCommand).first()
@@ -900,6 +908,35 @@ async def face_open_door(
                 pass
 
 
+# Mã QR ngắn để ảnh QR thưa, ô vuông to, dễ quét (kể cả bằng camera Tapo).
+# 10 ký tự từ 32 ký hiệu (bỏ I, O, 0, 1 dễ nhầm) = 50 bit ngẫu nhiên.
+# Mỗi mã dùng một lần và có hạn dùng nên vẫn rất khó đoán.
+QR_TOKEN_LENGTH = 10
+QR_TOKEN_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def make_qr_token(db: Session) -> str:
+    for _ in range(20):
+        token = "".join(
+            secrets.choice(QR_TOKEN_ALPHABET)
+            for _ in range(QR_TOKEN_LENGTH)
+        )
+
+        exists = (
+            db.query(QRCode)
+            .filter(QRCode.token == token)
+            .first()
+        )
+
+        if not exists:
+            return token
+
+    raise HTTPException(
+        status_code=500,
+        detail="Không tạo được mã QR duy nhất, vui lòng thử lại",
+    )
+
+
 @app.post("/qr/generate")
 def generate_qr(
     data: QRGenerateRequest,
@@ -921,7 +958,7 @@ def generate_qr(
             detail="Thời hạn QR tối đa là 24 giờ",
         )
 
-    token = str(uuid.uuid4())
+    token = make_qr_token(db)
     expired_at = datetime.now() + timedelta(
         minutes=data.expires_in_minutes
     )
@@ -940,7 +977,20 @@ def generate_qr(
 
     qr_path = os.path.join(QR_DIR, f"{token}.png")
 
-    qr_img = qrcode.make(token)
+    # Mức sửa lỗi Q, ô vuông to (20 px), viền trắng 4 ô: dễ quét hơn mặc định.
+    qr_builder = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_Q,
+        box_size=20,
+        border=4,
+    )
+    qr_builder.add_data(token)
+    qr_builder.make(fit=True)
+
+    qr_img = qr_builder.make_image(
+        fill_color="black",
+        back_color="white",
+    )
     qr_img.save(qr_path)
 
     add_log(
