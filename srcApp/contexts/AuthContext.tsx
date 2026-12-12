@@ -34,6 +34,10 @@ export type AccessLog = {
   title: string;
   detail: string;
   type: 'success' | 'failed' | 'warning' | 'info';
+  method?: string;
+  doorName?: string;
+  actorName?: string;
+  result?: string;
 };
 
 export type QRToken = {
@@ -44,6 +48,7 @@ export type QRToken = {
   used: boolean;
   usedAt?: number | null;
   qrImageUrl?: string;
+  doorCode: string;
 };
 
 type ActionResult = {
@@ -74,7 +79,8 @@ type AuthContextType = {
 
   openDoorByFaceImage: (
     imageUri: string
-  ) => Promise<ActionResult>;
+  ) => Promise<ActionResult & { faceTicket?: string }>;
+  confirmFaceDoor: (faceTicket: string, doorCode: string) => Promise<ActionResult>;
 
   loadUsers: () => Promise<void>;
 
@@ -97,7 +103,8 @@ type AuthContextType = {
 
   createGuestQR: (
     guestName: string,
-    minutes: number
+    minutes: number,
+    doorCode: string
   ) => Promise<QRToken>;
 
   cleanupExpiredQR: () => Promise<number>;
@@ -142,6 +149,7 @@ function formatHistoryTitle(
     AUTH: 'Đăng nhập',
     LOGIN: 'Đăng nhập',
     FACE: 'Khuôn mặt',
+    RFID: 'Thẻ RFID',
     FACE_REGISTER: 'Đăng ký khuôn mặt',
     QR: 'Mã QR',
     USER: 'Người dùng',
@@ -152,6 +160,7 @@ function formatHistoryTitle(
   const actionMap: Record<string, string> = {
     LOGIN: 'đăng nhập',
     UNLOCK: 'mở cửa',
+    FACE_VERIFY: 'xác thực khuôn mặt',
     CREATE_QR: 'tạo mã',
     CREATE_USER: 'thêm mới',
     UPDATE_USER: 'cập nhật',
@@ -258,10 +267,8 @@ export const AuthContext =
     refreshDoorStatus: async () => {},
     loadHistory: async () => {},
 
-    openDoorByFaceImage: async () => ({
-      ok: false,
-      message: '',
-    }),
+    openDoorByFaceImage: async () => ({ ok: false, message: '' }),
+    confirmFaceDoor: async () => ({ ok: false, message: '' }),
 
     loadUsers: async () => {},
 
@@ -291,6 +298,7 @@ export const AuthContext =
       guestName: '',
       expiredAt: 0,
       used: false,
+      doorCode: 'LOCK_DOOR',
     }),
 
     cleanupExpiredQR: async () => 0,
@@ -560,12 +568,12 @@ export function AuthProvider({
             item.action,
             item.result
           ),
-          detail:
-            item.message ||
-            'Không có nội dung',
-          type: logTypeFromResult(
-            item.result
-          ),
+          detail: item.message || 'Không có nội dung',
+          method: item.method,
+          doorName: item.door_name,
+          actorName: item.user_name || item.guest_name || (item.method === 'RFID' ? item.message : undefined),
+          result: item.result,
+          type: logTypeFromResult(item.result),
         }));
 
         setAccessLogs(logs);
@@ -823,74 +831,43 @@ export function AuthProvider({
     }
   };
 
-  const openDoorByFaceImage = async (
-    imageUri: string
-  ): Promise<ActionResult> => {
-    if (!token) {
-      return {
-        ok: false,
-        message: 'Bạn chưa đăng nhập',
-      };
-    }
-
+  const openDoorByFaceImage = async (imageUri: string): Promise<ActionResult & { faceTicket?: string }> => {
+    if (!token) return { ok: false, message: 'Bạn chưa đăng nhập' };
     try {
-      const response = await uploadFaceImage(
-        '/face/open-door',
-        imageUri,
-        token
-      );
-
-      if (response?.success) {
-        setDoorStatus('OPEN');
-        setFaceFailCount(0);
-
-        addLocalLog(
-          'Mở cửa bằng khuôn mặt',
-          response.message,
-          'success'
-        );
-
-        return {
-          ok: true,
-          message: response.message,
-        };
+      const response = await uploadFaceImage('/face/open-door', imageUri, token);
+      if (!response?.success || !response?.face_ticket) {
+        const next = faceFailCount + 1;
+        setFaceFailCount(next);
+        if (next >= 3) addAlert('Nhận diện khuôn mặt thất bại 3 lần liên tiếp');
+        return { ok: false, message: response?.message || 'Không nhận diện được khuôn mặt' };
       }
-
-      const nextFailCount =
-        faceFailCount + 1;
-
-      setFaceFailCount(nextFailCount);
-
-      if (nextFailCount >= 3) {
-        addAlert(
-          'Nhận diện khuôn mặt thất bại 3 lần liên tiếp'
-        );
-      }
-
-      return {
-        ok: false,
-        message:
-          response?.message ||
-          'Không nhận diện được khuôn mặt',
-      };
+      setFaceFailCount(0);
+      return { ok: true, message: response.message, faceTicket: response.face_ticket };
     } catch (error: any) {
-      const nextFailCount =
-        faceFailCount + 1;
+      setFaceFailCount(v => v + 1);
+      return { ok: false, message: error?.message || 'Không nhận diện được khuôn mặt' };
+    }
+  };
 
-      setFaceFailCount(nextFailCount);
-
-      return {
-        ok: false,
-        message:
-          error?.message ||
-          'Không nhận diện được khuôn mặt',
-      };
+  const confirmFaceDoor = async (faceTicket: string, doorCode: string): Promise<ActionResult> => {
+    if (!token) return { ok: false, message: 'Bạn chưa đăng nhập' };
+    try {
+      const response = await apiRequest('/face/open-door/confirm', {
+        method: 'POST',
+        body: JSON.stringify({ face_ticket: faceTicket, door_code: doorCode }),
+      }, token);
+      if (!response?.success) return { ok: false, message: response?.message || 'Không thể mở cửa' };
+      addLocalLog('Điều khiển cửa bằng khuôn mặt', `${user?.fullName || 'Người dùng'} · ${doorCode}`, 'success');
+      return { ok: true, message: response.message || 'Đã gửi lệnh mở cửa' };
+    } catch (error: any) {
+      return { ok: false, message: error?.message || 'Lỗi điều khiển cửa' };
     }
   };
 
   const createGuestQR = async (
     guestName: string,
-    minutes: number
+    minutes: number,
+    doorCode: string
   ): Promise<QRToken> => {
     if (!token) {
       throw new Error('Bạn chưa đăng nhập');
@@ -904,6 +881,7 @@ export function AuthProvider({
           guest_name:
             guestName.trim() || 'Khách',
           expires_in_minutes: minutes,
+          door_code: doorCode,
         }),
       },
       token
@@ -931,6 +909,7 @@ export function AuthProvider({
         ? new Date(rawQR.used_at).getTime()
         : null,
       qrImageUrl: rawQR.qr_image_url,
+      doorCode: rawQR.door_code || 'LOCK_DOOR',
     };
 
     setQrTokens(previous => [
@@ -1003,6 +982,7 @@ export function AuthProvider({
       loadHistory,
 
       openDoorByFaceImage,
+      confirmFaceDoor,
 
       loadUsers,
       addUser,
@@ -1028,7 +1008,12 @@ export function AuthProvider({
       usersLoading,
       refreshDoorStatus,
       loadHistory,
+      openDoorByFaceImage,
+      confirmFaceDoor,
       loadUsers,
+      createGuestQR,
+      cleanupExpiredQR,
+      closeDoor,
       addAlert,
       addLocalLog,
     ]

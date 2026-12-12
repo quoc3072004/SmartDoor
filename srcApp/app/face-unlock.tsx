@@ -40,6 +40,7 @@ const MAX_ATTEMPTS = 3;
 export default function FaceUnlockScreen() {
   const {
     openDoorByFaceImage,
+    confirmFaceDoor,
     faceFailCount,
   } = useContext(AuthContext);
 
@@ -68,6 +69,12 @@ export default function FaceUnlockScreen() {
 
   const [attemptCount, setAttemptCount] =
     useState(0);
+
+  // Ticket do backend cấp sau khi xác thực khuôn mặt thành công.
+  const [faceTicket, setFaceTicket] = useState<string | null>(null);
+
+  // Ngăn người dùng gửi nhiều lệnh mở cửa đồng thời.
+  const [openingDoor, setOpeningDoor] = useState(false);
 
   const clearTimers = useCallback(() => {
     if (captureTimerRef.current) {
@@ -208,10 +215,9 @@ export default function FaceUnlockScreen() {
       if (!mountedRef.current) return;
 
       if (result.ok) {
+        setFaceTicket(result.faceTicket || null);
         setStatus('success');
-        setMessage(
-          result.message || 'Mở cửa thành công'
-        );
+        setMessage('Khuôn mặt hợp lệ. Hãy chọn cơ cấu cửa cần điều khiển.');
 
         processingRef.current = false;
         return;
@@ -288,8 +294,49 @@ export default function FaceUnlockScreen() {
     scheduleCapture,
   ]);
 
+  const handleSelectDoor = async (
+    doorCode: 'LOCK_DOOR' | 'GATE'
+  ) => {
+    if (!faceTicket || openingDoor) return;
+
+    setOpeningDoor(true);
+
+    try {
+      const result = await confirmFaceDoor(
+        faceTicket,
+        doorCode
+      );
+
+      if (result.ok) {
+        setFaceTicket(null);
+        setMessage(
+          result.message || 'Đã gửi lệnh điều khiển cửa.'
+        );
+
+        Alert.alert(
+          'Thành công',
+          result.message || 'Đã gửi lệnh điều khiển cửa.'
+        );
+      } else {
+        Alert.alert(
+          'Không thể mở cửa',
+          result.message || 'Xác nhận điều khiển thất bại.'
+        );
+      }
+    } catch (error: any) {
+      Alert.alert(
+        'Lỗi kết nối',
+        error?.message || 'Không thể kết nối đến máy chủ.'
+      );
+    } finally {
+      setOpeningDoor(false);
+    }
+  };
+
   const handleRetry = () => {
     clearTimers();
+    setFaceTicket(null);
+    setOpeningDoor(false);
     processingRef.current = false;
     setAttemptCount(0);
     setStatus('preparing');
@@ -297,7 +344,7 @@ export default function FaceUnlockScreen() {
       'Đưa khuôn mặt vào giữa khung và nhìn thẳng camera.'
     );
 
-    setTimeout(() => {
+    captureTimerRef.current = setTimeout(() => {
       scheduleCapture();
     }, 300);
   };
@@ -558,14 +605,19 @@ export default function FaceUnlockScreen() {
           </TouchableOpacity>
         )}
 
-        {status === 'success' && (
-          <TouchableOpacity
-            style={styles.doneButton}
-            onPress={() => router.replace('/home')}
-          >
-            <Text style={styles.doneText}>
-              Trở về trang chủ
-            </Text>
+        {status === 'success' && faceTicket && (
+          <View style={{ gap: 10, marginTop: 14 }}>
+            <TouchableOpacity style={styles.doneButton} disabled={openingDoor} onPress={() => handleSelectDoor('LOCK_DOOR')}>
+              <Text style={styles.doneText}>{openingDoor ? 'Đang gửi lệnh...' : 'Mở khóa điện cửa chính'}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.doneButton} disabled={openingDoor} onPress={() => handleSelectDoor('GATE')}>
+              <Text style={styles.doneText}>{openingDoor ? 'Đang gửi lệnh...' : 'Điều khiển cửa cuốn'}</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+        {status === 'success' && !faceTicket && (
+          <TouchableOpacity style={styles.doneButton} onPress={() => router.replace('/home')}>
+            <Text style={styles.doneText}>Trở về trang chủ</Text>
           </TouchableOpacity>
         )}
 
@@ -585,7 +637,7 @@ const styles = StyleSheet.create({
   },
 
   darkOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     backgroundColor: 'rgba(0, 12, 10, 0.25)',
   },
 
@@ -725,14 +777,14 @@ const styles = StyleSheet.create({
   },
 
   processingOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     backgroundColor: 'rgba(0, 31, 27, 0.42)',
     alignItems: 'center',
     justifyContent: 'center',
   },
 
   resultOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     backgroundColor: 'rgba(0, 47, 40, 0.62)',
     alignItems: 'center',
     justifyContent: 'center',

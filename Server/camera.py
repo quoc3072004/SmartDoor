@@ -504,11 +504,11 @@ _qr = {
 
 
 def _use_tapo() -> bool:
-    return os.getenv("CAMERA_SOURCE", "esp32cam").strip().lower() == "tapo"
+    return os.getenv("CAMERA_SOURCE", "tapo").strip().lower() == "tapo"
 
 
 def _qr_enabled() -> bool:
-    return os.getenv("QR_SOURCE", "").strip().lower() == "tapo"
+    return os.getenv("QR_SOURCE", "tapo").strip().lower() == "tapo"
 
 
 def _session_still_streaming() -> bool:

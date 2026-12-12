@@ -78,13 +78,6 @@ bool oledAvailable = false;
 #define EXIT_BUTTON_PIN  27
 
 /*
-  Dây từ ESP32-CAM (lệnh mở cửa khi mất Wi-Fi/server):
-    ESP32-CAM GPIO14 (TX) -> DevKit GPIO16 (RX2)
-    GND hai board nối chung.
-*/
-#define CAM_LINK_RX_PIN  16
-
-/*
   RFID RC522 (SPI mặc định VSPI):
     SDA/SS -> GPIO5      SCK  -> GPIO18
     MOSI   -> GPIO23     MISO -> GPIO19
@@ -235,6 +228,9 @@ SemaphoreHandle_t reportMutex = nullptr;
 
 // Server yêu cầu mở khóa: luồng mạng đặt cờ, vòng lặp chính thực hiện.
 volatile bool serverOpenRequested = false;
+volatile bool serverGateRequested = false;
+String pendingAccessEvent = "";
+bool hasPendingAccessEvent = false;
 
 void queueReport(const String& message) {
   if (reportMutex) {
@@ -247,6 +243,13 @@ void queueReport(const String& message) {
   if (reportMutex) {
     xSemaphoreGive(reportMutex);
   }
+}
+
+void queueAccessEvent(const String& result, const String& message) {
+  if (reportMutex) xSemaphoreTake(reportMutex, portMAX_DELAY);
+  pendingAccessEvent = "{\"method\":\"RFID\",\"result\":\"" + result + "\",\"message\":\"" + message + "\"}";
+  hasPendingAccessEvent = true;
+  if (reportMutex) xSemaphoreGive(reportMutex);
 }
 
 // Exit debounce.
@@ -668,6 +671,7 @@ void setupRfid() {
 }
 
 // Thỉnh thoảng kiểm tra RC522, tự khởi tạo lại nếu bị treo.
+
 void checkRfidHealth() {
   unsigned long now = millis();
 
@@ -677,19 +681,37 @@ void checkRfidHealth() {
 
   lastRfidHealthMs = now;
 
-  if (rfidVersionValid()) {
+  byte version = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+
+  if (version != 0x00 && version != 0xFF) {
     rfidReady = true;
     return;
   }
 
-  Serial.println("RC522 mat phan hoi, khoi tao lai...");
+  rfidReady = false;
+
+  Serial.printf(
+    "[RFID ERROR] RC522 mat ket noi, VersionReg=0x%02X\n",
+    version
+  );
+
+  Serial.println("[RFID] Dang khoi tao lai...");
 
   rfid.PCD_Init();
   rfid.PCD_SetAntennaGain(RFID_GAIN);
   delay(50);
 
-  rfidReady = rfidVersionValid();
+  version = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+
+  rfidReady = (version != 0x00 && version != 0xFF);
+
+  Serial.printf(
+    "[RFID] Khoi tao lai: %s, VersionReg=0x%02X\n",
+    rfidReady ? "THANH CONG" : "THAT BAI",
+    version
+  );
 }
+
 
 String rfidUidToString(const MFRC522::Uid& uid) {
   String text = "";
@@ -720,6 +742,9 @@ bool isAllowedRfid(const String& uid) {
   return false;
 }
 
+// Thêm biến này cạnh các biến trạng thái RFID:
+bool rfidCardPresent = false;
+
 void updateRfid() {
   checkRfidHealth();
 
@@ -729,7 +754,7 @@ void updateRfid() {
 
     if (millis() - lastNotReadyMs >= 5000) {
       lastNotReadyMs = millis();
-      Serial.println("[RFID DBG] rfidReady = false (RC522 khong tra loi)");
+      Serial.println("[RFID DBG] rfidReady = false");
     }
 #endif
     return;
@@ -750,52 +775,94 @@ void updateRfid() {
     dbgLastPrintMs = now;
 
     Serial.printf(
-      "[RFID DBG] ver=0x%02X polls=%lu cards=%lu readFail=%lu ready=%d\n",
+      "[RFID DBG] ver=0x%02X polls=%lu cards=%lu readFail=%lu ready=%d present=%d\n",
       rfid.PCD_ReadRegister(MFRC522::VersionReg),
-      dbgPolls, dbgCards, dbgReadFail, (int)rfidReady
+      dbgPolls,
+      dbgCards,
+      dbgReadFail,
+      (int)rfidReady,
+      (int)rfidCardPresent
     );
   }
 #endif
 
-  if (!rfid.PICC_IsNewCardPresent()) {
+  // WUPA có thể đánh thức thẻ đang ở trạng thái HALT.
+  byte atqa[2];
+  byte atqaSize = sizeof(atqa);
+
+  MFRC522::StatusCode status =
+    rfid.PICC_WakeupA(atqa, &atqaSize);
+
+  // Không phát hiện thẻ: cho phép nhận lần quét tiếp theo.
+  if (status != MFRC522::STATUS_OK) {
+    rfidCardPresent = false;
+    return;
+  }
+
+  // Thẻ vẫn đang nằm trên đầu đọc: không xử lý lặp.
+  if (rfidCardPresent) {
     return;
   }
 
 #if RFID_DEBUG
   dbgCards++;
+  Serial.println("[RFID] Phat hien the!");
 #endif
 
+  // Đọc UID.
   if (!rfid.PICC_ReadCardSerial()) {
 #if RFID_DEBUG
     dbgReadFail++;
-    Serial.println("[RFID DBG] thay the nhung doc UID that bai");
+    Serial.println("[RFID ERROR] Khong doc duoc UID");
 #endif
+
+    rfid.PICC_HaltA();
+    rfid.PCD_StopCrypto1();
     return;
   }
 
   String uid = rfidUidToString(rfid.uid);
 
-  // Kết thúc phiên đọc để thẻ không bị đọc lặp liên tục.
+  Serial.print("RFID UID: ");
+  Serial.println(uid);
+
+  // Đánh dấu thẻ đang hiện diện để không xử lý lặp.
+  rfidCardPresent = true;
+
+  // Kết thúc phiên giao tiếp.
   rfid.PICC_HaltA();
   rfid.PCD_StopCrypto1();
 
+  now = millis();
+
+  // Chống đọc lặp cùng UID trong khoảng cooldown.
   if (
     uid == lastRfidUid &&
     now - lastRfidTimeMs < RFID_SAME_CARD_COOLDOWN_MS
   ) {
+    Serial.println("[RFID] Bo qua the do cooldown");
     return;
   }
 
   lastRfidUid = uid;
   lastRfidTimeMs = now;
 
-  Serial.print("RFID UID: ");
-  Serial.println(uid);
-
   if (isAllowedRfid(uid)) {
+    Serial.println("[RFID] ACCESS GRANTED");
+
+    queueAccessEvent(
+      "SUCCESS",
+      "UID " + uid + " duoc chap nhan"
+    );
+
     openDoor("RFID");
   } else {
-    Serial.println("RFID: the khong duoc phep");
+    Serial.println("[RFID] ACCESS DENIED");
+
+    queueAccessEvent(
+      "FAIL",
+      "UID " + uid + " bi tu choi"
+    );
 
     requestTemporaryOLED(
       "ACCESS DENIED",
@@ -805,32 +872,6 @@ void updateRfid() {
   }
 }
 
-// ======================================================
-// LỆNH TỪ ESP32-CAM (QR DỰ PHÒNG, KHÔNG CẦN WI-FI)
-// ======================================================
-
-String camLinkBuffer = "";
-
-void updateCamLink() {
-  while (Serial2.available()) {
-    char c = (char)Serial2.read();
-
-    if (c == '\n') {
-      camLinkBuffer.trim();
-
-      if (camLinkBuffer == "$OFFOPEN") {
-        Serial.println("ESP32-CAM: QR du phong hop le");
-        openDoor("OFFLINE_QR");
-      }
-
-      camLinkBuffer = "";
-    } else if (camLinkBuffer.length() < 32) {
-      camLinkBuffer += c;
-    } else {
-      camLinkBuffer = "";   // rác trên đường truyền
-    }
-  }
-}
 
 // ======================================================
 // EXIT BUTTON
@@ -1218,8 +1259,15 @@ void getConfigFromServer() {
   configureHttp(http);
   addDeviceHeaders(http, false);
 
+  unsigned long requestStart = millis();
+
   int httpCode =
     http.GET();
+  Serial.printf(
+    "[COMMAND] HTTP request took %lu ms, code=%d\n",
+    millis() - requestStart,
+    httpCode
+  );
 
   Serial.print("Config HTTP Code: ");
   Serial.println(httpCode);
@@ -1227,6 +1275,9 @@ void getConfigFromServer() {
   if (httpCode == 200) {
     String response =
       http.getString();
+    Serial.println("========== SERVER COMMAND ==========");
+    Serial.print("Response: ");
+    Serial.println(response);
 
     StaticJsonDocument<512> doc;
 
@@ -1446,6 +1497,7 @@ bool sendReport(
 // ======================================================
 
 void checkServerCommand() {
+  Serial.println("[COMMAND] Checking server command...");
   if (
     WiFi.status() != WL_CONNECTED ||
     relayOpening
@@ -1520,6 +1572,13 @@ void checkServerCommand() {
   String command =
     doc["command"] | "NONE";
 
+  // DEBUG: ghi nhận thời điểm nhận lệnh từ server
+  Serial.printf(
+    "[COMMAND] Received: %s at %lu ms\n",
+    command.c_str(),
+    millis()
+  );
+
   if (!success) {
     Serial.print(
       "Server command khong thanh cong: "
@@ -1538,11 +1597,12 @@ void checkServerCommand() {
   }
 
   /*
-    Mở cửa bằng QR hoặc khuôn mặt đều được
-    FastAPI chuyển thành OPEN_DOOR.
+    Lệnh điều khiển đã được backend phân loại theo cơ cấu cửa.
   */
-  if (command == "OPEN_DOOR") {
+  if (command == "OPEN_LOCK_DOOR" || command == "OPEN_DOOR") {
     serverOpenRequested = true;
+  } else if (command == "OPEN_GATE") {
+    serverGateRequested = true;
   }
 
   http.end();
@@ -1552,10 +1612,26 @@ void checkServerCommand() {
 // LUỒNG MẠNG (CHẠY RIÊNG, KHÔNG CHẶN PHẦN CỨNG)
 // ======================================================
 
+bool sendAccessEvent(const String& payload) {
+  WiFiClientSecure client;
+  HTTPClient http;
+  client.setInsecure();
+  if (!http.begin(client, makeUrl("/esp32/access-event"))) return false;
+  configureHttp(http);
+  addDeviceHeaders(http, true);
+  int code = http.POST(payload);
+  http.end();
+  return code >= 200 && code < 300;
+}
+
 void networkTask(void* param) {
   unsigned long lastCommand = 0;
   unsigned long lastHeartbeat = 0;
   unsigned long lastReportAttempt = 0;
+  unsigned long lastAccessEventAttempt = 0;
+
+  const unsigned long ACCESS_EVENT_RETRY_MS = 3000;
+
   bool firstSyncDone = false;
   unsigned long connectedSince = 0;
 
@@ -1567,11 +1643,6 @@ void networkTask(void* param) {
         connectedSince = now;
       }
 
-      /*
-        Chưa gọi HTTPS khi:
-        - mới kết nối WiFi (chờ nguồn ổn định),
-        - động cơ cửa cuốn đang chạy (tránh hai tải lớn cùng lúc).
-      */
       if (
         now - connectedSince < NET_START_DELAY_MS ||
         garageMoving()
@@ -1580,7 +1651,7 @@ void networkTask(void* param) {
         continue;
       }
 
-      // Lần đầu có mạng: lấy cấu hình và báo trạng thái.
+      // Đồng bộ cấu hình và heartbeat lần đầu.
       if (!firstSyncDone) {
         getConfigFromServer();
         sendHeartbeat();
@@ -1589,49 +1660,92 @@ void networkTask(void* param) {
         firstSyncDone = true;
       }
 
-      // Gửi báo cáo đang chờ (nếu thất bại, giữ lại và thử lại sau).
-      String message = "";
-      bool hasReport = false;
-
-      xSemaphoreTake(reportMutex, portMAX_DELAY);
-
-      if (pendingServerReport) {
-        message = pendingReportMessage;
-        hasReport = true;
-      }
-
-      xSemaphoreGive(reportMutex);
-
-      if (
-        hasReport &&
-        now - lastReportAttempt >= REPORT_RETRY_MS
-      ) {
-        lastReportAttempt = now;
-
-        if (sendReport(message)) {
-          xSemaphoreTake(reportMutex, portMAX_DELAY);
-
-          // Chỉ xóa nếu trong lúc gửi chưa có báo cáo mới.
-          if (pendingReportMessage == message) {
-            pendingServerReport = false;
-            pendingReportMessage = "";
-          }
-
-          xSemaphoreGive(reportMutex);
-        }
-      }
+      // 1. ƯU TIÊN KIỂM TRA LỆNH TỪ SERVER.
+      now = millis();
 
       if (now - lastCommand >= commandPollMs) {
         lastCommand = now;
         checkServerCommand();
       }
 
+      // 2. GỬI SỰ KIỆN RFID ĐANG CHỜ.
+      now = millis();
+
+      if (
+        now - lastAccessEventAttempt >= ACCESS_EVENT_RETRY_MS
+      ) {
+        String accessPayload = "";
+        bool hasAccessEvent = false;
+
+        xSemaphoreTake(reportMutex, portMAX_DELAY);
+
+        if (hasPendingAccessEvent) {
+          accessPayload = pendingAccessEvent;
+          hasAccessEvent = true;
+        }
+
+        xSemaphoreGive(reportMutex);
+
+        if (hasAccessEvent) {
+          lastAccessEventAttempt = now;
+
+          if (sendAccessEvent(accessPayload)) {
+            xSemaphoreTake(reportMutex, portMAX_DELAY);
+
+            if (pendingAccessEvent == accessPayload) {
+              pendingAccessEvent = "";
+              hasPendingAccessEvent = false;
+            }
+
+            xSemaphoreGive(reportMutex);
+          }
+        }
+      }
+
+      // 3. GỬI REPORT ĐANG CHỜ.
+      now = millis();
+
+      if (
+        pendingServerReport &&
+        now - lastReportAttempt >= REPORT_RETRY_MS
+      ) {
+        String message = "";
+        bool hasReport = false;
+
+        xSemaphoreTake(reportMutex, portMAX_DELAY);
+
+        if (pendingServerReport) {
+          message = pendingReportMessage;
+          hasReport = true;
+        }
+
+        xSemaphoreGive(reportMutex);
+
+        if (hasReport) {
+          lastReportAttempt = now;
+
+          if (sendReport(message)) {
+            xSemaphoreTake(reportMutex, portMAX_DELAY);
+
+            if (pendingReportMessage == message) {
+              pendingServerReport = false;
+              pendingReportMessage = "";
+            }
+
+            xSemaphoreGive(reportMutex);
+          }
+        }
+      }
+
+      // 4. HEARTBEAT.
+      now = millis();
+
       if (now - lastHeartbeat >= heartbeatIntervalMs) {
         lastHeartbeat = now;
         sendHeartbeat();
       }
+
     } else {
-      // Mất Wi-Fi: lần có mạng lại sẽ đồng bộ lại từ đầu.
       firstSyncDone = false;
       connectedSince = 0;
     }
@@ -1646,7 +1760,7 @@ void networkTask(void* param) {
 
 /*
   Luồng riêng cho phần "khóa cửa", chạy lõi 1, ưu tiên cao hơn loop().
-  Sở hữu: RFID (SPI), nút Exit, cảm biến cửa MC-38, relay, ESP32-CAM link.
+  Sở hữu: RFID (SPI), nút Exit, cảm biến cửa MC-38, relay, thiết bị ngoại vi.
   Không dùng OLED/I2C, không gọi mạng -> luôn phản hồi nhanh.
 */
 void accessTask(void* param) {
@@ -1657,18 +1771,19 @@ void accessTask(void* param) {
   }
 
   for (;;) {
-    updateCamLink();
     updateRfid();
     updateExitButton();
     updateDoorSensor();
     updateRelay();
 
-    // Server yêu cầu mở khóa (QR hoặc khuôn mặt) do luồng mạng đặt cờ.
+    // Lệnh từ máy chủ được tách riêng cho khóa điện và cửa cuốn.
     if (serverOpenRequested) {
       serverOpenRequested = false;
+
+      Serial.println("[ACCESS] Nhan lenh mo khoa tu Server");
+
       openDoor("SERVER");
     }
-
     vTaskDelay(tick);
   }
 }
@@ -1705,8 +1820,6 @@ void setup() {
   reportMutex = xSemaphoreCreateMutex();
   oledMutex = xSemaphoreCreateMutex();
 
-  // UART2 chỉ nhận (RX = GPIO16) từ ESP32-CAM.
-  Serial2.begin(9600, SERIAL_8N1, CAM_LINK_RX_PIN, -1);
 
   Serial.println();
   Serial.println("==============================");
@@ -1800,7 +1913,6 @@ void setup() {
     millis() - waitStart < 5000 &&
     WiFi.status() != WL_CONNECTED
   ) {
-    updateCamLink();
     updateRfid();
     updateExitButton();
     updateDoorSensor();
@@ -1886,9 +1998,16 @@ void loop() {
   /*
     Phân chia luồng:
       - networkTask (lõi 0): mọi cuộc gọi HTTPS tới server.
-      - accessTask  (lõi 1): RFID, nút Exit, MC-38, relay, link ESP32-CAM.
+      - accessTask  (lõi 1): RFID, nút Exit, MC-38 và relay.
       - loop()      (lõi 1): cửa cuốn (động cơ bước), OLED, WiFi reconnect.
   */
+  if (serverGateRequested) {
+    serverGateRequested = false;
+    if (!garageMoving() && garageState == GARAGE_CLOSED) {
+      startGarage(true);
+    }
+  }
+
   updateGarageButton();
   updateGarage();
 

@@ -151,6 +151,8 @@ class QRCode(Base):
         nullable=True,
     )
 
+    door_code = Column(String(30), nullable=False, default="LOCK_DOOR")
+
     expired_at = Column(
         DateTime,
         nullable=False,
@@ -213,6 +215,8 @@ class AccessLog(Base):
         index=True,
     )
 
+    door_code = Column(String(30), nullable=True, index=True)
+
     method = Column(
         String(30),
         nullable=False,
@@ -258,6 +262,8 @@ class DoorCommand(Base):
     __tablename__ = "door_commands"
 
     id = Column(Integer, primary_key=True, index=True)
+
+    door_code = Column(String(30), nullable=False, default="LOCK_DOOR")
 
     command = Column(
         String(30),

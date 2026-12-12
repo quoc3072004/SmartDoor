@@ -177,6 +177,16 @@ def ensure_schema():
                 "ADD COLUMN updated_at DATETIME"
             )
 
+        # Additive migration for per-door access records.
+        for table, column, definition in [
+            ("qr_codes", "door_code", "VARCHAR(30) NOT NULL DEFAULT 'LOCK_DOOR'"),
+            ("access_logs", "door_code", "VARCHAR(30)"),
+            ("door_commands", "door_code", "VARCHAR(30) NOT NULL DEFAULT 'LOCK_DOOR'"),
+        ]:
+            columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if columns and column not in columns:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
         # Tạo bảng face_profiles nếu database cũ chưa có.
         conn.execute(
             """
@@ -275,17 +285,18 @@ def start_background_workers():
     start_qr_scanner()
 
 
-def create_door_command(db: Session, command: str):
+def create_door_command(db: Session, command: str, door_code: str):
+    if door_code not in VALID_DOORS:
+        raise HTTPException(status_code=400, detail="Mã cửa không hợp lệ")
     cmd = db.query(DoorCommand).first()
-
     if not cmd:
-        cmd = DoorCommand(command=command, consumed=False)
+        cmd = DoorCommand(command=command, door_code=door_code, consumed=False)
         db.add(cmd)
     else:
         cmd.command = command
+        cmd.door_code = door_code
         cmd.consumed = False
         cmd.created_at = datetime.now()
-
     db.commit()
     db.refresh(cmd)
     return cmd
@@ -356,6 +367,7 @@ class UserUpdateRequest(BaseModel):
 class QRGenerateRequest(BaseModel):
     guest_name: str = "Khách"
     expires_in_minutes: int = 5
+    door_code: str = "LOCK_DOOR"
 
 
 class QRVerifyRequest(BaseModel):
@@ -364,6 +376,21 @@ class QRVerifyRequest(BaseModel):
 
 class DoorStatusRequest(BaseModel):
     status: str
+
+
+class FaceDoorConfirmRequest(BaseModel):
+    face_ticket: str
+    door_code: str
+
+
+class ESP32AccessEventRequest(BaseModel):
+    method: str = "RFID"
+    result: str
+    message: str = "Sự kiện RFID"
+
+
+VALID_DOORS = {"LOCK_DOOR", "GATE"}
+FACE_TICKETS: dict[str, tuple[int, datetime]] = {}
 
 
 def get_db():
@@ -393,10 +420,12 @@ def add_log(
     action: str = "ACCESS",
     user_id: int | None = None,
     qr_id: int | None = None,
+    door_code: str | None = None,
 ):
     log = AccessLog(
         user_id=user_id,
         qr_id=qr_id,
+        door_code=door_code,
         method=method,
         action=action,
         result=result,
@@ -837,8 +866,16 @@ async def face_open_door(
 
             if is_match:
                 matched_user = profile.user
+                if matched_user.id != current_user.id:
+                    add_log(db, "FACE", "FAIL", "Khuôn mặt không khớp tài khoản đang đăng nhập", action="FACE_VERIFY", user_id=current_user.id)
+                    return {"success": False, "message": "Khuôn mặt không khớp với tài khoản đang đăng nhập"}
 
-                create_door_command(db, "OPEN_DOOR")
+                ticket_now = datetime.now()
+                for old_ticket, (_, expires_at) in list(FACE_TICKETS.items()):
+                    if expires_at <= ticket_now:
+                        FACE_TICKETS.pop(old_ticket, None)
+                face_ticket = secrets.token_urlsafe(32)
+                FACE_TICKETS[face_ticket] = (matched_user.id, ticket_now + timedelta(seconds=90))
 
                 add_log(
                     db,
@@ -848,15 +885,19 @@ async def face_open_door(
                         f"Nhận diện {matched_user.name}, "
                         f"distance={distance:.4f}"
                     ),
-                    action="UNLOCK",
+                    action="FACE_VERIFY",
                     user_id=matched_user.id,
                 )
 
                 return {
                     "success": True,
-                    "message": f"Xin chào {matched_user.name}",
+                    "message": f"Xin chào {matched_user.name}. Vui lòng chọn cửa.",
                     "distance": distance,
-                    "command": "OPEN_DOOR",
+                    "face_ticket": face_ticket,
+                    "available_doors": [
+                        {"door_code": "LOCK_DOOR", "door_name": "Khóa điện cửa chính"},
+                        {"door_code": "GATE", "door_name": "Cửa cuốn mô hình"},
+                    ],
                     "user": {
                         "id": matched_user.id,
                         "name": matched_user.name,
@@ -937,6 +978,29 @@ def make_qr_token(db: Session) -> str:
     )
 
 
+@app.post("/face/open-door/confirm")
+def confirm_face_door(data: FaceDoorConfirmRequest, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ticket = data.face_ticket.strip()
+    door_code = data.door_code.strip().upper()
+    record = FACE_TICKETS.pop(ticket, None)
+    if not record or record[0] != current_user.id or datetime.now() > record[1]:
+        raise HTTPException(status_code=401, detail="Phiên xác thực khuôn mặt không hợp lệ hoặc đã hết hạn")
+    if door_code not in VALID_DOORS:
+        raise HTTPException(status_code=400, detail="Cửa được chọn không hợp lệ")
+    command = "OPEN_LOCK_DOOR" if door_code == "LOCK_DOOR" else "OPEN_GATE"
+
+    print(
+        f"[FACE CONFIRM] "
+        f"user_id={current_user.id}, "
+        f"door_code={door_code}, "
+        f"command={command}"
+    )
+
+    create_door_command(db, command, door_code)
+    add_log(db, "FACE", "SUCCESS", f"{current_user.name} yêu cầu mở {door_code}", action="UNLOCK", user_id=current_user.id, door_code=door_code)
+    return {"success": True, "message": "Đã gửi lệnh điều khiển cửa", "door_code": door_code, "command": command}
+
+
 @app.post("/qr/generate")
 def generate_qr(
     data: QRGenerateRequest,
@@ -945,6 +1009,9 @@ def generate_qr(
     db: Session = Depends(get_db),
 ):
     guest_name = data.guest_name.strip() or "Khách"
+    door_code = data.door_code.strip().upper()
+    if door_code not in VALID_DOORS:
+        raise HTTPException(status_code=400, detail="Cửa đích không hợp lệ")
 
     if data.expires_in_minutes < 1:
         raise HTTPException(
@@ -952,10 +1019,10 @@ def generate_qr(
             detail="Thời hạn QR phải ít nhất 1 phút",
         )
 
-    if data.expires_in_minutes > 1440:
+    if data.expires_in_minutes > 5:
         raise HTTPException(
             status_code=400,
-            detail="Thời hạn QR tối đa là 24 giờ",
+            detail="Thời hạn QR tối đa là 5 phút",
         )
 
     token = make_qr_token(db)
@@ -967,6 +1034,7 @@ def generate_qr(
         token=token,
         guest_name=guest_name,
         created_by_user_id=current_user.id,
+        door_code=door_code,
         used=False,
         expired_at=expired_at,
     )
@@ -999,9 +1067,10 @@ def generate_qr(
         "SUCCESS",
         (
             f"{current_user.username}: Tạo QR cho {guest_name}, "
-            f"{data.expires_in_minutes} phút"
+            f"{data.expires_in_minutes} phút, cửa={door_code}"
         ),
         action="CREATE_QR",
+        door_code=door_code,
         user_id=current_user.id,
         qr_id=qr.id,
     )
@@ -1015,6 +1084,7 @@ def generate_qr(
             "id": qr.id,
             "token": qr.token,
             "guest_name": qr.guest_name,
+            "door_code": qr.door_code,
             "used": qr.used,
             "qr_image_url": f"{base_url}/qr/image/{token}",
             "expired_at": qr.expired_at.isoformat(),
@@ -1072,6 +1142,7 @@ def verify_qr(
             f"QR của {qr.guest_name} đã được sử dụng",
             action="UNLOCK",
             qr_id=qr.id,
+            door_code=qr.door_code,
         )
 
         return {
@@ -1104,6 +1175,7 @@ def verify_qr(
             "QR đã hết hạn và được xóa",
             action="UNLOCK",
             qr_id=None,
+            door_code=qr.door_code,
         )
 
         return {
@@ -1112,12 +1184,27 @@ def verify_qr(
             "command": "DENY",
         }
 
-    qr.used = True
-    qr.used_at = datetime.now()
-
+    # Atomic one-time claim: concurrent scans cannot both consume one QR.
+    claimed_at = datetime.now()
+    claimed = (
+        db.query(QRCode)
+        .filter(
+            QRCode.id == qr.id,
+            QRCode.used.is_(False),
+            QRCode.expired_at > claimed_at,
+        )
+        .update(
+            {"used": True, "used_at": claimed_at},
+            synchronize_session=False,
+        )
+    )
     db.commit()
+    if claimed != 1:
+        add_log(db, "QR", "FAIL", "QR đã được sử dụng hoặc hết hạn trong lúc xác thực", action="UNLOCK", qr_id=qr.id, door_code=qr.door_code)
+        return {"success": False, "message": "QR đã được sử dụng hoặc hết hạn", "command": "DENY"}
 
-    create_door_command(db, "OPEN_DOOR")
+    command = "OPEN_LOCK_DOOR" if qr.door_code == "LOCK_DOOR" else "OPEN_GATE"
+    create_door_command(db, command, qr.door_code)
 
     add_log(
         db,
@@ -1126,12 +1213,14 @@ def verify_qr(
         f"Mở cửa cho khách: {qr.guest_name}",
         action="UNLOCK",
         qr_id=qr.id,
+        door_code=qr.door_code,
     )
 
     return {
         "success": True,
         "message": f"QR hợp lệ, xin chào {qr.guest_name}",
-        "command": "OPEN_DOOR",
+        "command": command,
+        "door_code": qr.door_code,
         "guest_name": qr.guest_name,
     }
 
@@ -1211,12 +1300,11 @@ def get_history(
             {
                 "id": log.id,
                 "user_id": log.user_id,
-                "user_name": (
-                    log.user.name
-                    if log.user
-                    else None
-                ),
+                "user_name": (log.user.name if log.user else None),
+                "guest_name": (log.qr_code.guest_name if log.qr_code else None),
                 "qr_id": log.qr_id,
+                "door_code": log.door_code,
+                "door_name": {"LOCK_DOOR": "Khóa điện cửa chính", "GATE": "Cửa cuốn mô hình"}.get(log.door_code, "Không xác định"),
                 "method": log.method,
                 "action": log.action,
                 "result": log.result,
@@ -1239,6 +1327,17 @@ def esp32_get_command(
 ):
     cmd = db.query(DoorCommand).first()
 
+    # DEBUG: Kiểm tra lệnh đang lưu trong database
+    if cmd:
+        print(
+            f"[ESP32 COMMAND] "
+            f"command={cmd.command}, "
+            f"door_code={cmd.door_code}, "
+            f"consumed={cmd.consumed}"
+        )
+    else:
+        print("[ESP32 COMMAND] Không có lệnh trong database")
+
     if not cmd or cmd.consumed or cmd.command == "NONE":
         return {
             "success": True,
@@ -1246,15 +1345,23 @@ def esp32_get_command(
         }
 
     command = cmd.command
+    print(
+        f"[ESP32 COMMAND] RETURNING "
+        f"command={command}, "
+        f"door_code={cmd.door_code}"
+    )
 
     cmd.command = "NONE"
     cmd.consumed = True
 
     db.commit()
 
+    print(f"[ESP32 COMMAND] Đã gửi lệnh: {command}")
+
     return {
         "success": True,
         "command": command,
+        "door_code": cmd.door_code,
     }
 
 
@@ -1300,6 +1407,16 @@ def esp32_report(
         "message": "Server đã nhận trạng thái ESP32",
         "door_status": data.door_status,
     }
+
+@app.post("/esp32/access-event")
+def esp32_access_event(data: ESP32AccessEventRequest, _: None = Depends(verify_devkit_key), db: Session = Depends(get_db)):
+    method = data.method.upper()
+    result = data.result.upper()
+    if method != "RFID" or result not in {"SUCCESS", "FAIL"}:
+        raise HTTPException(status_code=400, detail="Sự kiện không hợp lệ")
+    add_log(db, "RFID", result, data.message[:500], action="UNLOCK", door_code="LOCK_DOOR")
+    return {"success": True}
+
 
 @app.post("/esp32/heartbeat")
 def esp32_heartbeat(

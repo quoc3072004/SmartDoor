@@ -6,6 +6,7 @@ import {
   StyleSheet,
   Text,
   TouchableOpacity,
+  ScrollView,
   View,
 } from 'react-native';
 import { WebView } from 'react-native-webview';
@@ -19,7 +20,7 @@ type TapoDirection = 'left' | 'right' | 'up' | 'down';
 
 type CameraStatus = {
   state: 'idle' | 'starting' | 'streaming' | 'stopping' | 'offline';
-  source?: 'tapo' | 'esp32cam';
+  source?: 'tapo';
   requested_mode: string;
   actual_mode: string;
   device_online: boolean;
@@ -46,7 +47,7 @@ export default function CameraMonitorScreen() {
   const [message, setMessage] = useState('Đang bật camera...');
   const [streamUrl, setStreamUrl] = useState<string | null>(null);
   const [remaining, setRemaining] = useState(0);
-  const [source, setSource] = useState<string>('esp32cam');
+  const [source, setSource] = useState<string>('tapo');
 
   const [ptzBusy, setPtzBusy] = useState(false);
   const [ptzMessage, setPtzMessage] = useState('');
@@ -257,7 +258,12 @@ document.getElementById('v').onerror=function(){
     <View style={styles.screen}>
       <View style={styles.glow} />
 
-      <View style={styles.content}>
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={styles.content}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+      >
         <NeoBack />
 
         <Text style={styles.title}>Camera Monitor</Text>
@@ -361,15 +367,6 @@ document.getElementById('v').onerror=function(){
           </View>
         )}
 
-        {source !== 'tapo' && (
-          <View style={styles.notice}>
-            <Text style={styles.noticeText}>
-              Trong lúc giám sát, việc quét QR tại cửa tạm thời bị tắt. Hãy tắt
-              camera khi xem xong.
-            </Text>
-          </View>
-        )}
-
         {phase === 'live' || phase === 'connecting' ? (
           <TouchableOpacity style={styles.stopButton} onPress={stopAndClose}>
             <Text style={styles.stopText}>Tắt camera</Text>
@@ -379,7 +376,7 @@ document.getElementById('v').onerror=function(){
             <Text style={styles.startText}>Bật lại</Text>
           </TouchableOpacity>
         )}
-      </View>
+      </ScrollView>
     </View>
   );
 }
@@ -398,10 +395,14 @@ const styles = StyleSheet.create({
     borderRadius: 160,
     backgroundColor: 'rgba(73,242,228,0.16)',
   },
-  content: {
+  scroll: {
     flex: 1,
-    paddingTop: 58,
-    paddingHorizontal: 22,
+  },
+  content: {
+    flexGrow: 1,
+    paddingTop: 48,
+    paddingHorizontal: 18,
+    paddingBottom: 40,
   },
   title: {
     color: neo.cyan,
@@ -417,6 +418,7 @@ const styles = StyleSheet.create({
   videoBox: {
     width: '100%',
     aspectRatio: 4 / 3,
+    maxHeight: 300,
     backgroundColor: '#000',
     borderRadius: 24,
     overflow: 'hidden',
@@ -513,7 +515,7 @@ const styles = StyleSheet.create({
     fontSize: 16,
   },
   ptzContainer: {
-  marginTop: 20,
+  marginTop: 16,
   padding: 16,
   backgroundColor: 'rgba(255,255,255,0.045)',
   borderRadius: 20,

@@ -27,6 +27,7 @@ export default function QRManagementScreen() {
 
   const [guestName, setGuestName] = useState('Khách');
   const [minutes, setMinutes] = useState('5');
+  const [doorCode, setDoorCode] = useState<'LOCK_DOOR' | 'GATE'>('LOCK_DOOR');
   const [latestQR, setLatestQR] = useState<QRToken | null>(null);
 
   const handleCreate = async () => {
@@ -43,7 +44,7 @@ export default function QRManagementScreen() {
     }
 
     try {
-      const qr = await createGuestQR(guestName, time);
+      const qr = await createGuestQR(guestName, time, doorCode);
       setLatestQR(qr);
     } catch (err: any) {
       Alert.alert('Lỗi', err.message);
@@ -114,7 +115,7 @@ export default function QRManagementScreen() {
             <Text style={styles.logo}>⌂ Smart Door</Text>
             <Text style={styles.title}>Mã QR khách</Text>
             <Text style={styles.subTitle}>
-              Tạo mã QR dùng một lần cho khách. ESP32-CAM sẽ đảm nhiệm phần quét mã.
+              Tạo mã QR dùng một lần cho khách. Camera Tapo C200 sẽ quét mã và xác thực quyền theo cửa đã chọn.
             </Text>
           </View>
         </View>
@@ -130,6 +131,14 @@ export default function QRManagementScreen() {
             onChangeText={setGuestName}
           />
 
+          <Text style={{ color: '#A8BDBC', fontWeight: '800', marginBottom: 10 }}>Cửa được cấp quyền</Text>
+          <View style={{ flexDirection: 'row', gap: 10, marginBottom: 12 }}>
+            {(['LOCK_DOOR', 'GATE'] as const).map(code => (
+              <TouchableOpacity key={code} onPress={() => setDoorCode(code)} style={[styles.createButton, { flex: 1, backgroundColor: doorCode === code ? '#49F2E4' : 'rgba(255,255,255,0.12)' }]}>
+                <Text style={[styles.createButtonText, { color: doorCode === code ? '#001B19' : '#FFFFFF' }]}>{code === 'LOCK_DOOR' ? 'Khóa điện' : 'Cửa cuốn'}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
           <TextInput
             style={styles.input}
             placeholder="Thời hạn phút, ví dụ 5"
@@ -150,6 +159,7 @@ export default function QRManagementScreen() {
               <View>
                 <Text style={styles.qrTitle}>Quyền truy cập khách</Text>
                 <Text style={styles.qrGuest}>{latestQR.guestName}</Text>
+              <Text style={styles.qrGuest}>Cửa: {latestQR.doorCode === "GATE" ? "Cửa cuốn" : "Khóa điện cửa chính"}</Text>
               </View>
 
               <View style={styles.statusPill}>
@@ -195,6 +205,7 @@ export default function QRManagementScreen() {
                   <Text style={styles.qrName}>
                     QR{String(index + 1).padStart(3, '0')} · {item.guestName}
                   </Text>
+                  <Text style={styles.qrText}>Cửa: {item.doorCode === "GATE" ? "Cửa cuốn" : "Khóa điện cửa chính"}</Text>
                   <Text style={styles.qrText}>
                     Hết hạn: {new Date(item.expiredAt).toLocaleString('vi-VN')}
                   </Text>

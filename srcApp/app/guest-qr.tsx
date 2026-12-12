@@ -19,6 +19,7 @@ export default function GuestQRScreen() {
 
   const [guestName, setGuestName] = useState('Khách');
   const [minutes, setMinutes] = useState('5');
+  const [doorCode, setDoorCode] = useState<'LOCK_DOOR' | 'GATE'>('LOCK_DOOR');
   const [currentToken, setCurrentToken] = useState<string | null>(null);
   const [expiredAt, setExpiredAt] = useState<number | null>(null);
 
@@ -36,7 +37,7 @@ export default function GuestQRScreen() {
     }
 
     try {
-      const qr = await createGuestQR(guestName, time);
+      const qr = await createGuestQR(guestName, time, doorCode);
       setCurrentToken(qr.token);
       setExpiredAt(qr.expiredAt);
     } catch (err: any) {
@@ -92,6 +93,14 @@ export default function GuestQRScreen() {
         onChangeText={setGuestName}
       />
 
+      <Text style={styles.desc}>Cửa được cấp quyền</Text>
+      <View style={{ flexDirection: 'row', gap: 10, marginBottom: 12 }}>
+        {(['LOCK_DOOR', 'GATE'] as const).map(code => (
+          <TouchableOpacity key={code} onPress={() => setDoorCode(code)} style={[styles.button, { flex: 1, backgroundColor: doorCode === code ? '#16A34A' : '#64748B' }]}>
+            <Text style={styles.buttonText}>{code === 'LOCK_DOOR' ? 'Khóa điện' : 'Cửa cuốn'}</Text>
+          </TouchableOpacity>
+        ))}
+      </View>
       <TextInput
         style={styles.input}
         placeholder="Thời hạn phút, ví dụ 5"
@@ -131,6 +140,7 @@ export default function GuestQRScreen() {
       {qrTokens.map(item => (
         <View key={item.token} style={styles.historyItem}>
           <Text style={styles.historyName}>{item.guestName}</Text>
+          <Text style={styles.historyText}>Cửa: {item.doorCode === "GATE" ? "Cửa cuốn" : "Khóa điện cửa chính"}</Text>
           <Text style={styles.historyText}>Token: {item.token}</Text>
           <Text style={styles.historyText}>
             Trạng thái: {item.used ? 'Đã dùng' : 'Chưa dùng'}

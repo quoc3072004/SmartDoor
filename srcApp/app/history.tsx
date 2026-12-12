@@ -1,11 +1,12 @@
-import { useContext } from 'react';
+import { useContext, useEffect } from 'react';
 import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import NeoBack from '../components/NeoBack';
 import { AuthContext } from '../contexts/AuthContext';
 import { neo } from '../constants/neolock';
 
 export default function HistoryScreen() {
-  const { accessLogs } = useContext(AuthContext);
+  const { accessLogs, loadHistory } = useContext(AuthContext);
+  useEffect(() => { void loadHistory(); }, [loadHistory]);
 
   return (
     <View style={styles.screen}>
@@ -27,7 +28,11 @@ export default function HistoryScreen() {
               </View>
               <View style={{ flex: 1 }}>
                 <Text style={styles.itemTitle}>{log.title}</Text>
-                <Text style={styles.detail}>{log.detail.replace('admin đăng nhập thành công', 'Quản trị viên đăng nhập thành công')}</Text>
+                <Text style={styles.detail}>Người thực hiện: {log.actorName || 'Khách / Thiết bị'}</Text>
+                <Text style={styles.detail}>Phương thức: {log.method || 'Hoạt động hệ thống'}</Text>
+                <Text style={styles.detail}>Cơ cấu cửa: {log.doorName || 'Không áp dụng'}</Text>
+                <Text style={styles.detail}>Kết quả: {log.result || log.type.toUpperCase()}</Text>
+                <Text style={styles.detail}>{log.detail}</Text>
               </View>
             </View>
           ))
