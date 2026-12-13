@@ -81,7 +81,7 @@ bool oledAvailable = false;
   RFID RC522 (SPI mặc định VSPI):
     SDA/SS -> GPIO5      SCK  -> GPIO18
     MOSI   -> GPIO23     MISO -> GPIO19
-    RST    -> GPIO32     IRQ  -> GPIO33 (không dùng, thư viện không cần)
+    RST    -> GPIO32     IRQ  -> không nối (thư viện không cần)
     3.3V   -> 3V3 (TUYỆT ĐỐI không nối 5V)     GND -> GND
 */
 #define RFID_SS_PIN   5
@@ -188,7 +188,6 @@ bool temporaryMessageActive = false;   // chỉ luồng chính (loop) dùng
 bool pendingServerReport = false;
 
 /*
-  [SỬA - từ bản test RFID]
   Khi relay đóng/ngắt, nguồn 3.3V bị nhiễu làm RC522 tự reset:
   VersionReg vẫn đọc OK nhưng ăng-ten (TxControlReg) bị tắt -> không thấy thẻ.
   Mỗi lần relay đổi trạng thái ta yêu cầu khởi tạo lại RC522.
@@ -247,6 +246,11 @@ SemaphoreHandle_t reportMutex = nullptr;
 // Server yêu cầu mở khóa: luồng mạng đặt cờ, vòng lặp chính thực hiện.
 volatile bool serverOpenRequested = false;
 volatile bool serverGateRequested = false;
+volatile bool serverGateCloseRequested = false;
+
+// Thẻ RFID yêu cầu đóng/mở cửa cuốn: accessTask đặt cờ, loop() thực hiện.
+volatile bool rfidGarageToggleRequested = false;
+
 String pendingAccessEvent = "";
 bool hasPendingAccessEvent = false;
 
@@ -571,7 +575,7 @@ void openDoor(const String& source) {
 
   relayOpening = true;
 
-  // [SỬA] Relay vừa đóng -> RC522 có thể bị reset bởi nhiễu nguồn.
+  // Relay vừa đóng -> RC522 có thể bị reset bởi nhiễu nguồn.
   requestRfidReinit();
 
   Serial.print("MO KHOA - nguon: ");
@@ -587,7 +591,7 @@ void closeDoorRelay() {
 
   relayOpening = false;
 
-  // [SỬA] Relay vừa ngắt (xung ngược từ khóa điện từ) -> khởi tạo lại RC522.
+  // Relay vừa ngắt (xung ngược từ khóa điện từ) -> khởi tạo lại RC522.
   requestRfidReinit();
 
   Serial.println(
@@ -637,17 +641,16 @@ void updateRelay() {
 // ======================================================
 
 /*
-  Danh sách UID thẻ được phép, ghi cứng trong code.
-  Cách lấy UID: nạp code, mở Serial Monitor (115200), quét thẻ,
-  chép dòng "RFID UID: AA:BB:CC:DD" vào danh sách bên dưới.
+  Hai thẻ, hai chức năng (ghi cứng trong code).
+  Cách lấy UID thẻ mới: nạp code, mở Serial Monitor (115200), quét thẻ,
+  chép dòng "[RFID] UID: AA:BB:CC:DD" vào bên dưới.
 */
-const char* ALLOWED_RFID_UIDS[] = {
-  "10:AF:2A:53",
-  "B1:40:52:0A",   // thẻ của bạn (thêm thẻ khác: thêm mỗi thẻ một dòng)
-};
 
-const size_t ALLOWED_RFID_COUNT =
-  sizeof(ALLOWED_RFID_UIDS) / sizeof(ALLOWED_RFID_UIDS[0]);
+// Thẻ mở khóa điện từ (cửa chính, relay 5 giây).
+const char* RFID_LOCK_UID   = "10:AF:2A:53";
+
+// Thẻ đóng/mở cửa cuốn (quẹt 1 lần: đang đóng thì mở, đang mở thì đóng).
+const char* RFID_GARAGE_UID = "B1:40:52:0A";
 
 const unsigned long RFID_POLL_MS = 40;
 
@@ -662,7 +665,7 @@ unsigned long dbgPolls = 0, dbgCards = 0, dbgReadFail = 0;
 unsigned long dbgLastPrintMs = 0;
 const unsigned long RFID_SAME_CARD_COOLDOWN_MS = 1500;
 
-// [SỬA] Kiểm tra RC522 (VersionReg + ăng-ten) mỗi 0.5 giây (trước là 10 giây).
+// Kiểm tra RC522 (VersionReg + ăng-ten) mỗi 0.5 giây (trước là 10 giây).
 const unsigned long RFID_HEALTH_CHECK_MS = 500;
 
 MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
@@ -701,7 +704,7 @@ void setupRfid() {
 }
 
 /*
-  [SỬA] Khởi tạo lại SPI + RC522 (hard reset qua chân RST, bật lại ăng-ten).
+  Khởi tạo lại SPI + RC522 (hard reset qua chân RST, bật lại ăng-ten).
   Chỉ gọi từ accessTask (hoặc setup trước khi tạo task).
 */
 void rfidReinit(const char* why) {
@@ -730,7 +733,7 @@ void rfidReinit(const char* why) {
 }
 
 /*
-  [SỬA] Kiểm tra sức khỏe RC522:
+  Kiểm tra sức khỏe RC522:
     1. Relay vừa đóng/ngắt -> khởi tạo lại sau ~50ms.
     2. VersionReg = 0x00/0xFF -> mất kết nối SPI -> reinit.
     3. Ăng-ten bị tắt (TxControlReg & 0x03 != 0x03) -> chip vừa tự reset
@@ -809,14 +812,12 @@ String rfidUidToString(const MFRC522::Uid& uid) {
   return text;
 }
 
-bool isAllowedRfid(const String& uid) {
-  for (size_t i = 0; i < ALLOWED_RFID_COUNT; i++) {
-    if (uid.equalsIgnoreCase(ALLOWED_RFID_UIDS[i])) {
-      return true;
-    }
-  }
+bool isLockCard(const String& uid) {
+  return uid.equalsIgnoreCase(RFID_LOCK_UID);
+}
 
-  return false;
+bool isGarageCard(const String& uid) {
+  return uid.equalsIgnoreCase(RFID_GARAGE_UID);
 }
 
 
@@ -982,32 +983,56 @@ void updateRfid() {
   // 7. KIỂM TRA QUYỀN TRUY CẬP
   // ==========================================
 
-  if (isAllowedRfid(uid)) {
+  if (isLockCard(uid)) {
+    // ---- Thẻ khóa điện từ ----
     Serial.println(
-      "[RFID] ACCESS GRANTED"
+      "[RFID] ACCESS GRANTED - khoa dien tu"
     );
 
-    // Ghi nhận sự kiện truy cập để gửi lên server.
     queueAccessEvent(
       "SUCCESS",
-      "UID " + uid + " duoc chap nhan"
+      "UID " + uid + " mo khoa dien tu"
     );
 
-    // Mở khóa điện cửa chính.
     openDoor("RFID");
 
+  } else if (isGarageCard(uid)) {
+    // ---- Thẻ cửa cuốn ----
+    if (garageMoving()) {
+      Serial.println(
+        "[RFID] The cua cuon: bo qua, cua cuon dang chay"
+      );
+
+      requestTemporaryOLED(
+        "GARAGE DOOR",
+        "BUSY",
+        "Please wait"
+      );
+    } else {
+      Serial.println(
+        "[RFID] ACCESS GRANTED - cua cuon"
+      );
+
+      queueAccessEvent(
+        "SUCCESS",
+        "UID " + uid + " dong/mo cua cuon"
+      );
+
+      // Không gọi startGarage() ở đây: loop() mới là nơi điều khiển động cơ.
+      rfidGarageToggleRequested = true;
+    }
+
   } else {
+    // ---- Thẻ lạ ----
     Serial.println(
       "[RFID] ACCESS DENIED"
     );
 
-    // Ghi nhận thẻ không hợp lệ.
     queueAccessEvent(
       "FAIL",
       "UID " + uid + " bi tu choi"
     );
 
-    // Hiển thị thông báo trên OLED.
     requestTemporaryOLED(
       "ACCESS DENIED",
       "Unknown card",
@@ -1124,6 +1149,18 @@ void setupGarage() {
   prefs.begin("smartdoor", false);
 
   bool wasOpen = prefs.getBool("garage_open", false);
+
+  /*
+    Giữ nút cửa cuốn (GPIO14) lúc cấp nguồn/reset -> đặt lại trạng thái
+    = ĐÃ ĐÓNG mà không chạy động cơ. Dùng khi vị trí thật của cửa lệch với
+    trạng thái lưu (mô hình không có công tắc hành trình).
+    Hãy đưa cửa về vị trí đóng bằng tay trước.
+  */
+  if (digitalRead(GARAGE_BUTTON_PIN) == GARAGE_BUTTON_PRESSED) {
+    wasOpen = false;
+    prefs.putBool("garage_open", false);
+    Serial.println("Cua cuon: GIU NUT luc khoi dong -> dat lai trang thai = DA DONG");
+  }
 
   garageState = wasOpen ? GARAGE_OPEN : GARAGE_CLOSED;
 
@@ -1325,6 +1362,10 @@ void beginWiFi() {
 
   // Giảm công suất phát để giảm dòng đỉnh.
   WiFi.setTxPower(WIFI_TX_POWER);
+
+  // Tắt modem-sleep: mặc định ESP32 ngủ giữa các beacon nên mỗi gói
+  // tin bị trễ thêm 100-300ms. (Tăng ~20-30mA dòng tiêu thụ.)
+  WiFi.setSleep(false);
 
   lastWiFiRetryMs =
     millis();
@@ -1646,8 +1687,18 @@ bool sendReport(
 // COMMAND
 // ======================================================
 
+// Kết nối HTTPS dùng lại giữa các lần poll lệnh (chỉ networkTask dùng).
+// Trước đây mỗi lần poll tạo kết nối TLS mới (bắt tay TLS mất 1-3 giây).
+WiFiClientSecure cmdClient;
+HTTPClient cmdHttp;
+bool cmdHttpInit = false;
+
+/*
+  Long-poll: server giữ yêu cầu tối đa 5 giây cho tới khi có lệnh nên lệnh tới
+  ngay lập tức. HTTP_TIMEOUT_MS (8s) phải lớn hơn thời gian chờ này.
+  Server cũ chưa hỗ trợ ?wait= vẫn chạy bình thường (trả ngay như trước).
+*/
 void checkServerCommand() {
-  Serial.println("[COMMAND] Checking server command...");
   if (
     WiFi.status() != WL_CONNECTED ||
     relayOpening
@@ -1655,15 +1706,15 @@ void checkServerCommand() {
     return;
   }
 
-  WiFiClientSecure secureClient;
-  HTTPClient http;
+  if (!cmdHttpInit) {
+    cmdClient.setInsecure();
+    cmdHttp.setReuse(true);
+    cmdHttpInit = true;
+  }
 
-  secureClient.setInsecure();
+  unsigned long t0 = millis();
 
-  String url =
-    makeUrl("/esp32/command");
-
-  if (!http.begin(secureClient, url)) {
+  if (!cmdHttp.begin(cmdClient, makeUrl("/esp32/command?wait=5"))) {
     Serial.println(
       "Khong khoi tao duoc command HTTPS"
     );
@@ -1671,33 +1722,38 @@ void checkServerCommand() {
     return;
   }
 
-  configureHttp(http);
-  addDeviceHeaders(http, false);
+  configureHttp(cmdHttp);
+  addDeviceHeaders(cmdHttp, false);
 
   int httpCode =
-    http.GET();
+    cmdHttp.GET();
+
+  unsigned long reqMs = millis() - t0;
 
   if (httpCode != 200) {
     if (httpCode <= 0) {
       Serial.print("Command Error: ");
       Serial.println(
-        http.errorToString(httpCode)
+        cmdHttp.errorToString(httpCode)
       );
     } else {
       Serial.print("Command HTTP Code: ");
       Serial.println(httpCode);
 
       Serial.print("Response: ");
-      Serial.println(http.getString());
+      Serial.println(cmdHttp.getString());
     }
 
-    http.end();
+    cmdHttp.end();
+    cmdClient.stop();   // bỏ kết nối hỏng, lần sau bắt tay lại
 
     return;
   }
 
   String response =
-    http.getString();
+    cmdHttp.getString();
+
+  cmdHttp.end();        // reuse=true: giữ kết nối TLS còn sống
 
   StaticJsonDocument<384> doc;
 
@@ -1711,8 +1767,6 @@ void checkServerCommand() {
     Serial.print("Loi JSON command: ");
     Serial.println(error.c_str());
 
-    http.end();
-
     return;
   }
 
@@ -1722,12 +1776,15 @@ void checkServerCommand() {
   String command =
     doc["command"] | "NONE";
 
-  // DEBUG: ghi nhận thời điểm nhận lệnh từ server
-  Serial.printf(
-    "[COMMAND] Received: %s at %lu ms\n",
-    command.c_str(),
-    millis()
-  );
+  // Chỉ in khi có lệnh hoặc request chậm (tránh spam Serial).
+  if (command != "NONE" || reqMs > 1500) {
+    Serial.printf(
+      "[COMMAND] %s | request mat %lu ms | t=%lu ms\n",
+      command.c_str(),
+      reqMs,
+      millis()
+    );
+  }
 
   if (!success) {
     Serial.print(
@@ -1736,14 +1793,7 @@ void checkServerCommand() {
 
     Serial.println(response);
 
-    http.end();
-
     return;
-  }
-
-  if (command != "NONE") {
-    Serial.print("Command: ");
-    Serial.println(command);
   }
 
   /*
@@ -1753,9 +1803,14 @@ void checkServerCommand() {
     serverOpenRequested = true;
   } else if (command == "OPEN_GATE") {
     serverGateRequested = true;
+  } else if (command == "CLOSE_GATE") {
+    serverGateCloseRequested = true;
+  } else if (command != "NONE") {
+    Serial.printf(
+      "[COMMAND] Lenh KHONG nhan dien: %s (firmware chi biet OPEN_LOCK_DOOR/OPEN_DOOR/OPEN_GATE/CLOSE_GATE)\n",
+      command.c_str()
+    );
   }
-
-  http.end();
 }
 
 // ======================================================
@@ -2070,6 +2125,13 @@ void setup() {
     updateGarageButton();
     updateGarage();
 
+    // Thẻ cửa cuốn quẹt trong lúc chờ WiFi: xử lý luôn tại đây
+    // (accessTask/loop chưa chạy).
+    if (rfidGarageToggleRequested) {
+      rfidGarageToggleRequested = false;
+      toggleGarage();
+    }
+
     // Hiện tiến trình lên OLED (nếu đang mở khóa/có thông báo thì ưu tiên).
     if (relayOpening || tempRequestPending || oledClearTemp) {
       updateOLED();
@@ -2153,9 +2215,42 @@ void loop() {
   */
   if (serverGateRequested) {
     serverGateRequested = false;
-    if (!garageMoving() && garageState == GARAGE_CLOSED) {
+
+    if (garageMoving()) {
+      Serial.println("[GATE] Bo qua OPEN_GATE: cua cuon dang chay");
+      queueReport("Gate: OPEN_GATE IGNORED, garage is moving");
+    } else if (garageState == GARAGE_OPEN) {
+      // Trạng thái lưu = đã mở (không có công tắc hành trình nên không
+      // biết vị trí thật). Nếu thực tế cửa đang đóng, bấm nút cửa cuốn
+      // một lần để đồng bộ lại.
+      Serial.println("[GATE] Bo qua OPEN_GATE: trang thai luu la DA MO");
+      queueReport("Gate: OPEN_GATE IGNORED, saved state is OPEN");
+    } else {
+      Serial.println("[GATE] Nhan OPEN_GATE tu server -> mo cua cuon");
+      queueReport("Gate: OPEN_GATE received, opening");
       startGarage(true);
     }
+  }
+
+  if (serverGateCloseRequested) {
+    serverGateCloseRequested = false;
+
+    if (garageMoving()) {
+      Serial.println("[GATE] Bo qua CLOSE_GATE: cua cuon dang chay");
+    } else if (garageState == GARAGE_CLOSED) {
+      Serial.println("[GATE] Bo qua CLOSE_GATE: trang thai luu la DA DONG");
+      queueReport("Gate: CLOSE_GATE IGNORED, saved state is CLOSED");
+    } else {
+      Serial.println("[GATE] Nhan CLOSE_GATE tu server -> dong cua cuon");
+      queueReport("Gate: CLOSE_GATE received, closing");
+      startGarage(false);
+    }
+  }
+
+  // Thẻ RFID dành cho cửa cuốn: hành vi giống nhấn nút cửa cuốn.
+  if (rfidGarageToggleRequested) {
+    rfidGarageToggleRequested = false;
+    toggleGarage();   // tự bỏ qua nếu cửa cuốn đang chạy
   }
 
   updateGarageButton();

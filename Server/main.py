@@ -6,10 +6,12 @@ from datetime import datetime, timedelta
 import os
 import sqlite3
 import secrets
+import threading
+import time
 import uuid
 
 import qrcode
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -285,6 +287,10 @@ def start_background_workers():
     start_qr_scanner()
 
 
+# Đánh thức các request /esp32/command đang chờ (long-poll) ngay khi có lệnh mới.
+_cmd_event = threading.Event()
+
+
 def create_door_command(db: Session, command: str, door_code: str):
     if door_code not in VALID_DOORS:
         raise HTTPException(status_code=400, detail="Mã cửa không hợp lệ")
@@ -299,6 +305,7 @@ def create_door_command(db: Session, command: str, door_code: str):
         cmd.created_at = datetime.now()
     db.commit()
     db.refresh(cmd)
+    _cmd_event.set()
     return cmd
 
 
@@ -1322,47 +1329,56 @@ def get_history(
 
 @app.get("/esp32/command")
 def esp32_get_command(
+    wait: float = Query(0, ge=0, le=20),
     _: None = Depends(verify_devkit_key),
     db: Session = Depends(get_db),
 ):
-    cmd = db.query(DoorCommand).first()
+    """
+    ESP32 hỏi lệnh. wait=0: trả ngay (như cũ). wait=N (giây): giữ yêu cầu
+    tối đa N giây cho tới khi có lệnh mới (long-poll) -> lệnh tới ESP32
+    gần như tức thì thay vì chờ tới lần poll kế tiếp.
+    """
+    deadline = time.monotonic() + wait
 
-    # DEBUG: Kiểm tra lệnh đang lưu trong database
-    if cmd:
-        print(
-            f"[ESP32 COMMAND] "
-            f"command={cmd.command}, "
-            f"door_code={cmd.door_code}, "
-            f"consumed={cmd.consumed}"
-        )
-    else:
-        print("[ESP32 COMMAND] Không có lệnh trong database")
+    while True:
+        # Xóa cờ TRƯỚC khi đọc DB để không bỏ lỡ lệnh vừa được tạo.
+        _cmd_event.clear()
+        db.expire_all()
 
-    if not cmd or cmd.consumed or cmd.command == "NONE":
-        return {
-            "success": True,
-            "command": "NONE",
-        }
+        cmd = db.query(DoorCommand).first()
 
-    command = cmd.command
-    print(
-        f"[ESP32 COMMAND] RETURNING "
-        f"command={command}, "
-        f"door_code={cmd.door_code}"
-    )
+        if cmd and not cmd.consumed and cmd.command != "NONE":
+            command = cmd.command
+            door_code = cmd.door_code
 
-    cmd.command = "NONE"
-    cmd.consumed = True
+            print(
+                f"[ESP32 COMMAND {datetime.now():%H:%M:%S}] RETURNING "
+                f"command={command}, "
+                f"door_code={door_code}"
+            )
 
-    db.commit()
+            cmd.command = "NONE"
+            cmd.consumed = True
 
-    print(f"[ESP32 COMMAND] Đã gửi lệnh: {command}")
+            db.commit()
 
-    return {
-        "success": True,
-        "command": command,
-        "door_code": cmd.door_code,
-    }
+            print(f"[ESP32 COMMAND] Đã gửi lệnh: {command}")
+
+            return {
+                "success": True,
+                "command": command,
+                "door_code": door_code,
+            }
+
+        remaining = deadline - time.monotonic()
+
+        if remaining <= 0:
+            return {
+                "success": True,
+                "command": "NONE",
+            }
+
+        _cmd_event.wait(remaining)
 
 
 @app.post("/esp32/close-door")
@@ -1383,6 +1399,12 @@ def esp32_report(
             status_code=400,
             detail="door_status không hợp lệ",
         )
+
+    print(
+        f"[ESP32 REPORT {datetime.now():%H:%M:%S}] "
+        f"door={data.door_status}, relay={data.relay_status}, "
+        f"message={data.message}"
+    )
 
     door = get_or_create_door(db)
     door.status = data.door_status

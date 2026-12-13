@@ -309,7 +309,11 @@ def _status_payload(s: CameraSession) -> dict:
 # ======================================================
 
 # Ép OpenCV/FFmpeg dùng RTSP qua TCP (ổn định hơn UDP trên Wi-Fi).
-os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+# nobuffer/low_delay: không gom bộ đệm -> giảm trễ hình (quan trọng cho quét QR).
+os.environ.setdefault(
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay",
+)
 
 TAPO_FRAME_INTERVAL = 0.1     # ~10 khung/giây gửi cho app
 TAPO_MAX_WIDTH = 640          # thu nhỏ để nhẹ băng thông qua Cloudflare
@@ -527,8 +531,21 @@ def _make_qr_detector(cv2):
     return cls() if cls is not None else cv2.QRCodeDetector()
 
 
+# stream1 của Tapo là Full HD+: dò QR trên ảnh lớn rất chậm -> thu nhỏ trước.
+QR_DECODE_WIDTH = int(os.getenv("QR_DECODE_WIDTH", "1280"))
+
+
 def _decode_qr(cv2, detector, frame) -> str | None:
     try:
+        h, w = frame.shape[:2]
+
+        if w > QR_DECODE_WIDTH:
+            frame = cv2.resize(
+                frame,
+                (QR_DECODE_WIDTH, int(h * QR_DECODE_WIDTH / w)),
+                interpolation=cv2.INTER_AREA,
+            )
+
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         text, _points, _straight = detector.detectAndDecode(gray)
     except cv2.error:
@@ -580,7 +597,7 @@ def _handle_qr_token(token: str) -> None:
     _qr["last_result"] = {"ok": ok, "message": message}
     _qr["last_at"] = datetime.now().isoformat(timespec="seconds")
 
-    print(f"[QR] {'OK' if ok else 'TỪ CHỐI'}: {message}")
+    print(f"[QR {datetime.now():%H:%M:%S}] {'OK' if ok else 'TỪ CHỐI'}: {message}")
 
 
 def _tapo_worker(stop_event: threading.Event, sid: int, persistent: bool) -> None:
@@ -600,6 +617,11 @@ def _tapo_worker(stop_event: threading.Event, sid: int, persistent: bool) -> Non
             import cv2  # import muộn: server vẫn chạy nếu không dùng Tapo
 
             cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+
+            try:
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)   # chỉ giữ khung mới nhất
+            except Exception:  # noqa: BLE001
+                pass
 
             if not cap.isOpened():
                 raise RuntimeError(
@@ -652,7 +674,12 @@ def _tapo_worker(stop_event: threading.Event, sid: int, persistent: bool) -> Non
                 if detector is not None and now - last_qr >= QR_SCAN_INTERVAL:
                     last_qr = now
 
+                    t_dec = time.monotonic()
                     token = _decode_qr(cv2, detector, frame)
+                    dec_ms = (time.monotonic() - t_dec) * 1000
+
+                    if dec_ms > 250:
+                        print(f"[QR] Cảnh báo: dò QR mất {dec_ms:.0f} ms (hình bị trễ nếu kéo dài)")
 
                     if token:
                         _handle_qr_token(token)
