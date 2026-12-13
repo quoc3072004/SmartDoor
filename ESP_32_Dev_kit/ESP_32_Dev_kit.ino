@@ -188,6 +188,24 @@ bool temporaryMessageActive = false;   // chỉ luồng chính (loop) dùng
 bool pendingServerReport = false;
 
 /*
+  [SỬA - từ bản test RFID]
+  Khi relay đóng/ngắt, nguồn 3.3V bị nhiễu làm RC522 tự reset:
+  VersionReg vẫn đọc OK nhưng ăng-ten (TxControlReg) bị tắt -> không thấy thẻ.
+  Mỗi lần relay đổi trạng thái ta yêu cầu khởi tạo lại RC522.
+  Chỉ accessTask gọi requestRfidReinit() và thực hiện reinit nên không
+  có tranh chấp SPI giữa các luồng.
+*/
+volatile bool rfidReinitRequested = false;
+volatile unsigned long rfidReinitAtMs = 0;
+
+// Gọi mỗi khi relay đóng/ngắt: RC522 sẽ được khởi tạo lại sau ~50ms
+// (chờ nhiễu lắng xuống).
+void requestRfidReinit() {
+  rfidReinitAtMs = millis() + 50;
+  rfidReinitRequested = true;
+}
+
+/*
   Nguồn mở khóa dùng mã số thay vì String để hai luồng
   không đọc/ghi String cùng lúc (String không an toàn đa luồng).
 */
@@ -553,6 +571,9 @@ void openDoor(const String& source) {
 
   relayOpening = true;
 
+  // [SỬA] Relay vừa đóng -> RC522 có thể bị reset bởi nhiễu nguồn.
+  requestRfidReinit();
+
   Serial.print("MO KHOA - nguon: ");
   Serial.println(source);
 }
@@ -565,6 +586,9 @@ void closeDoorRelay() {
   setRelay(false);
 
   relayOpening = false;
+
+  // [SỬA] Relay vừa ngắt (xung ngược từ khóa điện từ) -> khởi tạo lại RC522.
+  requestRfidReinit();
 
   Serial.println(
     "HET 5 GIAY -> TAT RELAY"
@@ -618,7 +642,8 @@ void updateRelay() {
   chép dòng "RFID UID: AA:BB:CC:DD" vào danh sách bên dưới.
 */
 const char* ALLOWED_RFID_UIDS[] = {
-  "10:AF:2A:53",   // thẻ của bạn (thêm thẻ khác: thêm mỗi thẻ một dòng)
+  "10:AF:2A:53",
+  "B1:40:52:0A",   // thẻ của bạn (thêm thẻ khác: thêm mỗi thẻ một dòng)
 };
 
 const size_t ALLOWED_RFID_COUNT =
@@ -636,7 +661,9 @@ const byte RFID_GAIN = 0x40;
 unsigned long dbgPolls = 0, dbgCards = 0, dbgReadFail = 0;
 unsigned long dbgLastPrintMs = 0;
 const unsigned long RFID_SAME_CARD_COOLDOWN_MS = 1500;
-const unsigned long RFID_HEALTH_CHECK_MS = 10000;
+
+// [SỬA] Kiểm tra RC522 (VersionReg + ăng-ten) mỗi 0.5 giây (trước là 10 giây).
+const unsigned long RFID_HEALTH_CHECK_MS = 500;
 
 MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
 
@@ -646,6 +673,9 @@ String lastRfidUid = "";
 unsigned long lastRfidTimeMs = 0;
 unsigned long lastRfidPollMs = 0;
 unsigned long lastRfidHealthMs = 0;
+
+// Trạng thái thẻ vật lý đang nằm trên đầu đọc.
+bool rfidCardStillPresent = false;
 
 bool rfidVersionValid() {
   byte v = rfid.PCD_ReadRegister(MFRC522::VersionReg);
@@ -670,10 +700,54 @@ void setupRfid() {
   }
 }
 
-// Thỉnh thoảng kiểm tra RC522, tự khởi tạo lại nếu bị treo.
+/*
+  [SỬA] Khởi tạo lại SPI + RC522 (hard reset qua chân RST, bật lại ăng-ten).
+  Chỉ gọi từ accessTask (hoặc setup trước khi tạo task).
+*/
+void rfidReinit(const char* why) {
+  Serial.printf("[RFID] Khoi tao lai RC522 (%s)\n", why);
 
+  SPI.begin(18, 19, 23, RFID_SS_PIN);
+
+  rfid.PCD_Init();
+  rfid.PCD_SetAntennaGain(RFID_GAIN);
+  delay(10);
+
+  rfidReady = rfidVersionValid();
+
+  // Thẻ đang nằm trên đầu đọc sẽ được nhận lại như thẻ mới;
+  // cooldown cùng UID vẫn chống mở khóa lặp.
+  rfidCardStillPresent = false;
+
+#if RFID_DEBUG
+  Serial.printf(
+    "[RFID] Sau reinit: ready=%d VersionReg=0x%02X TxControl=0x%02X\n",
+    (int)rfidReady,
+    rfid.PCD_ReadRegister(MFRC522::VersionReg),
+    rfid.PCD_ReadRegister(MFRC522::TxControlReg)
+  );
+#endif
+}
+
+/*
+  [SỬA] Kiểm tra sức khỏe RC522:
+    1. Relay vừa đóng/ngắt -> khởi tạo lại sau ~50ms.
+    2. VersionReg = 0x00/0xFF -> mất kết nối SPI -> reinit.
+    3. Ăng-ten bị tắt (TxControlReg & 0x03 != 0x03) -> chip vừa tự reset
+       (VersionReg vẫn đọc OK nên cách kiểm tra cũ không phát hiện được).
+*/
 void checkRfidHealth() {
   unsigned long now = millis();
+
+  if (rfidReinitRequested && (long)(now - rfidReinitAtMs) >= 0) {
+    rfidReinitRequested = false;
+
+    rfidReinit("sau relay");
+
+    lastRfidHealthMs = millis();
+
+    return;
+  }
 
   if (now - lastRfidHealthMs < RFID_HEALTH_CHECK_MS) {
     return;
@@ -681,35 +755,37 @@ void checkRfidHealth() {
 
   lastRfidHealthMs = now;
 
-  byte version = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+  byte version =
+    rfid.PCD_ReadRegister(MFRC522::VersionReg);
 
-  if (version != 0x00 && version != 0xFF) {
-    rfidReady = true;
+  if (version == 0x00 || version == 0xFF) {
+    rfidReady = false;
+
+    Serial.printf(
+      "[RFID ERROR] RC522 mat ket noi, VersionReg=0x%02X\n",
+      version
+    );
+
+    rfidReinit("mat ket noi SPI");
+
     return;
   }
 
-  rfidReady = false;
+  byte tx =
+    rfid.PCD_ReadRegister(MFRC522::TxControlReg);
 
-  Serial.printf(
-    "[RFID ERROR] RC522 mat ket noi, VersionReg=0x%02X\n",
-    version
-  );
+  if ((tx & 0x03) != 0x03) {
+    Serial.printf(
+      "[RFID ERROR] Ang-ten bi tat, TxControl=0x%02X\n",
+      tx
+    );
 
-  Serial.println("[RFID] Dang khoi tao lai...");
+    rfidReinit("ang-ten bi tat");
 
-  rfid.PCD_Init();
-  rfid.PCD_SetAntennaGain(RFID_GAIN);
-  delay(50);
+    return;
+  }
 
-  version = rfid.PCD_ReadRegister(MFRC522::VersionReg);
-
-  rfidReady = (version != 0x00 && version != 0xFF);
-
-  Serial.printf(
-    "[RFID] Khoi tao lai: %s, VersionReg=0x%02X\n",
-    rfidReady ? "THANH CONG" : "THAT BAI",
-    version
-  );
+  rfidReady = true;
 }
 
 
@@ -729,6 +805,7 @@ String rfidUidToString(const MFRC522::Uid& uid) {
   }
 
   text.toUpperCase();
+
   return text;
 }
 
@@ -742,10 +819,13 @@ bool isAllowedRfid(const String& uid) {
   return false;
 }
 
-// Thêm biến này cạnh các biến trạng thái RFID:
-bool rfidCardPresent = false;
+
 
 void updateRfid() {
+  // ==========================================
+  // 1. KIỂM TRA TRẠNG THÁI RC522
+  // ==========================================
+
   checkRfidHealth();
 
   if (!rfidReady) {
@@ -754,11 +834,19 @@ void updateRfid() {
 
     if (millis() - lastNotReadyMs >= 5000) {
       lastNotReadyMs = millis();
-      Serial.println("[RFID DBG] rfidReady = false");
+
+      Serial.println(
+        "[RFID DBG] RC522 chua san sang"
+      );
     }
 #endif
+
     return;
   }
+
+  // ==========================================
+  // 2. GIỚI HẠN TẦN SUẤT POLLING
+  // ==========================================
 
   unsigned long now = millis();
 
@@ -775,102 +863,164 @@ void updateRfid() {
     dbgLastPrintMs = now;
 
     Serial.printf(
-      "[RFID DBG] ver=0x%02X polls=%lu cards=%lu readFail=%lu ready=%d present=%d\n",
+      "[RFID DBG] ver=0x%02X tx=0x%02X polls=%lu cards=%lu readFail=%lu ready=%d present=%d\n",
       rfid.PCD_ReadRegister(MFRC522::VersionReg),
+      rfid.PCD_ReadRegister(MFRC522::TxControlReg),
       dbgPolls,
       dbgCards,
       dbgReadFail,
       (int)rfidReady,
-      (int)rfidCardPresent
+      (int)rfidCardStillPresent
     );
   }
 #endif
 
-  // WUPA có thể đánh thức thẻ đang ở trạng thái HALT.
+  // ==========================================
+  // 3. ĐÁNH THỨC VÀ PHÁT HIỆN THẺ BẰNG WUPA
+  // ==========================================
+
   byte atqa[2];
   byte atqaSize = sizeof(atqa);
 
   MFRC522::StatusCode status =
     rfid.PICC_WakeupA(atqa, &atqaSize);
 
-  // Không phát hiện thẻ: cho phép nhận lần quét tiếp theo.
   if (status != MFRC522::STATUS_OK) {
-    rfidCardPresent = false;
+    // Không nhận được phản hồi -> thẻ đã được nhấc ra.
+    rfidCardStillPresent = false;
     return;
   }
 
-  // Thẻ vẫn đang nằm trên đầu đọc: không xử lý lặp.
-  if (rfidCardPresent) {
+  // Thẻ vẫn nằm trên đầu đọc, không đọc lại.
+  if (rfidCardStillPresent) {
     return;
   }
+
+  Serial.println(
+    "[RFID TEST] Phat hien the thanh cong"
+  );
 
 #if RFID_DEBUG
   dbgCards++;
-  Serial.println("[RFID] Phat hien the!");
+
+  Serial.println(
+    "[RFID] Phat hien the moi!"
+  );
 #endif
 
-  // Đọc UID.
+  // ==========================================
+  // 4. ĐỌC UID
+  // ==========================================
+
   if (!rfid.PICC_ReadCardSerial()) {
+    Serial.println(
+      "[RFID TEST] Phat hien the NHUNG doc UID THAT BAI"
+    );
+
 #if RFID_DEBUG
     dbgReadFail++;
-    Serial.println("[RFID ERROR] Khong doc duoc UID");
+
+    Serial.println(
+      "[RFID ERROR] Khong doc duoc UID"
+    );
 #endif
 
     rfid.PICC_HaltA();
     rfid.PCD_StopCrypto1();
+
     return;
   }
 
+  // Đã phát hiện và đọc UID thành công.
+  rfidCardStillPresent = true;
+
   String uid = rfidUidToString(rfid.uid);
 
-  Serial.print("RFID UID: ");
+  Serial.println(
+    "[RFID TEST] Doc UID thanh cong"
+  );
+
+  Serial.println(
+    "================================"
+  );
+
+  Serial.print("[RFID] UID: ");
   Serial.println(uid);
 
-  // Đánh dấu thẻ đang hiện diện để không xử lý lặp.
-  rfidCardPresent = true;
+  // ==========================================
+  // 5. KẾT THÚC PHIÊN GIAO TIẾP
+  // ==========================================
 
-  // Kết thúc phiên giao tiếp.
   rfid.PICC_HaltA();
   rfid.PCD_StopCrypto1();
 
+  // ==========================================
+  // 6. CHỐNG QUÉT LẶP
+  // ==========================================
+
   now = millis();
 
-  // Chống đọc lặp cùng UID trong khoảng cooldown.
   if (
     uid == lastRfidUid &&
     now - lastRfidTimeMs < RFID_SAME_CARD_COOLDOWN_MS
   ) {
-    Serial.println("[RFID] Bo qua the do cooldown");
+    Serial.println(
+      "[RFID] Bo qua - dang trong cooldown"
+    );
+
+    Serial.println(
+      "================================"
+    );
+
     return;
   }
 
   lastRfidUid = uid;
   lastRfidTimeMs = now;
 
-  if (isAllowedRfid(uid)) {
-    Serial.println("[RFID] ACCESS GRANTED");
+  // ==========================================
+  // 7. KIỂM TRA QUYỀN TRUY CẬP
+  // ==========================================
 
+  if (isAllowedRfid(uid)) {
+    Serial.println(
+      "[RFID] ACCESS GRANTED"
+    );
+
+    // Ghi nhận sự kiện truy cập để gửi lên server.
     queueAccessEvent(
       "SUCCESS",
       "UID " + uid + " duoc chap nhan"
     );
 
+    // Mở khóa điện cửa chính.
     openDoor("RFID");
-  } else {
-    Serial.println("[RFID] ACCESS DENIED");
 
+  } else {
+    Serial.println(
+      "[RFID] ACCESS DENIED"
+    );
+
+    // Ghi nhận thẻ không hợp lệ.
     queueAccessEvent(
       "FAIL",
       "UID " + uid + " bi tu choi"
     );
 
+    // Hiển thị thông báo trên OLED.
     requestTemporaryOLED(
       "ACCESS DENIED",
       "Unknown card",
       uid
     );
   }
+
+  Serial.println(
+    "================================"
+  );
 }
+
+
 
 
 // ======================================================
