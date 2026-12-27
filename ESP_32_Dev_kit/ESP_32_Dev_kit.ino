@@ -105,7 +105,7 @@ bool oledAvailable = false;
 
 // 28BYJ-48 half-step: 4096 bước = 1 vòng trục ra.
 // Điều chỉnh cho vừa hành trình cửa cuốn của mô hình.
-const long GARAGE_TRAVEL_STEPS = 8192;            // = 2 vòng trục ra
+const long GARAGE_TRAVEL_STEPS = 4096;            // = 1 vòng trục ra
 const unsigned long GARAGE_STEP_INTERVAL_US = 1500;   // nhỏ = nhanh (không dưới ~1000)
 
 // Nếu cửa chạy ngược chiều (mở lại thành đóng), đổi 1 thành -1.
@@ -140,8 +140,8 @@ const int8_t GARAGE_OPEN_DIRECTION = 1;
 // TIME CONFIG
 // ======================================================
 
-// Khóa chỉ được cấp điện tối đa 5 giây.
-const unsigned long UNLOCK_TIME_MS = 5000;
+// Khóa chỉ được cấp điện tối đa 10 giây.
+const unsigned long UNLOCK_TIME_MS = 10000;
 
 // Poll command mặc định mỗi 1 giây.
 unsigned long commandPollMs = 1000;
@@ -595,26 +595,26 @@ void closeDoorRelay() {
   requestRfidReinit();
 
   Serial.println(
-    "HET 5 GIAY -> TAT RELAY"
+    "HET 10 GIAY -> TAT RELAY"
   );
 
   String message;
 
   switch (unlockSourceCode) {
     case SRC_SERVER:
-      message = "Door unlocked by server for 5 seconds";
+      message = "Door unlocked by server for 10 seconds";
       break;
     case SRC_EXIT:
-      message = "Door unlocked by exit button for 5 seconds";
+      message = "Door unlocked by exit button for 10 seconds";
       break;
     case SRC_OFFLINE_QR:
-      message = "Door unlocked by emergency QR for 5 seconds";
+      message = "Door unlocked by emergency QR for 10 seconds";
       break;
     case SRC_RFID:
-      message = "Door unlocked by RFID card for 5 seconds";
+      message = "Door unlocked by RFID card for 10 seconds";
       break;
     default:
-      message = "Door unlocked for 5 seconds";
+      message = "Door unlocked for 10 seconds";
       break;
   }
 
@@ -646,7 +646,7 @@ void updateRelay() {
   chép dòng "[RFID] UID: AA:BB:CC:DD" vào bên dưới.
 */
 
-// Thẻ mở khóa điện từ (cửa chính, relay 5 giây).
+// Thẻ mở khóa điện từ (cửa chính, relay 10 giây).
 const char* RFID_LOCK_UID   = "10:AF:2A:53";
 
 // Thẻ đóng/mở cửa cuốn (quẹt 1 lần: đang đóng thì mở, đang mở thì đóng).
@@ -1148,7 +1148,7 @@ void setupGarage() {
   */
   prefs.begin("smartdoor", false);
 
-  bool wasOpen = prefs.getBool("garage_open", false);
+  bool wasOpen = prefs.getBool("garage_v2", false);
 
   /*
     Giữ nút cửa cuốn (GPIO14) lúc cấp nguồn/reset -> đặt lại trạng thái
@@ -1158,7 +1158,7 @@ void setupGarage() {
   */
   if (digitalRead(GARAGE_BUTTON_PIN) == GARAGE_BUTTON_PRESSED) {
     wasOpen = false;
-    prefs.putBool("garage_open", false);
+    prefs.putBool("garage_v2", false);
     Serial.println("Cua cuon: GIU NUT luc khoi dong -> dat lai trang thai = DA DONG");
   }
 
@@ -1192,7 +1192,7 @@ void finishGarage() {
 
   garageReleaseCoils();
 
-  prefs.putBool("garage_open", opened);
+  prefs.putBool("garage_v2", opened);
 
   Serial.println(
     opened
